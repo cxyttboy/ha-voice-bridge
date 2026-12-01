@@ -1,0 +1,766 @@
+/// <reference types="@songloft/plugin-sdk" />
+//
+// HA语音桥接 v1.4.1 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
+//
+// 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
+//   1) 实时拉取 HA 实体列表（带缓存）
+//   2) 交给 OpenAI 兼容 LLM 做意图解析，直接从实体列表里选出 entity_id + service
+//   3) 用 HA 长期令牌直接调用 HA REST API 执行，不依赖 webhook 自动化
+//   4) LLM 不可用时回退到内置关键词规则引擎（保证基本可用）
+//
+// 不监听 MIoT、不含音乐/播放 —— 与原版 Starlight / 智能音箱插件并存不冲突。
+// v1.2.0 新增 WebView 配置页：直接在插件界面里改 LLM / HA 参数并保存。
+// v1.3.0 修正规则引擎：补 water_heater（燃气热水器）域；规则兜底优先按实体名直连 HA；
+//         LLM 无意图时不再直接放弃，继续走规则兜底。
+// v1.3.1 修正 /test 提示：区分"LLM 未配置"与"HA 令牌未配置导致 LLM 未启用"。
+// v1.4.0 语音闭环：识别到控制意图后调用智能音箱插件 /mina/interrupt 打断小爱默认回答，
+//         执行 HA 成功后调用 /mina/tts 播报自定义反馈（失败也播报简短提示）。
+//
+// payload（智能音箱插件推送）：
+//   { messages: [ { message: { timestamp_ms, response: { answer: [ { question, content } ] } } } ] }
+//   用户语音 = answer[].question
+//
+import type { HTTPRequest, HTTPResponse } from '@songloft/plugin-sdk';
+
+// ============ 配置（storage 键 ha_bridge_cfg 覆盖内置默认）============
+type LlmProvider = 'qwen' | 'doubao' | 'custom';
+
+// 内置预设：只填 provider + api_key，base/model 自动带出
+const PROVIDER_PRESETS: Record<string, { name: string; base: string; model: string }> = {
+  qwen:   { name: '通义千问(阿里云百炼)', base: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  doubao: { name: '豆包(火山方舟)',       base: 'https://ark.cn-beijing.volces.com/api/v3',         model: 'doubao-seed-2-1-pro-260915' },
+};
+
+interface BridgeConfig {
+  enabled: boolean;
+  // LLM（OpenAI 兼容）
+  llm_provider: LlmProvider; // qwen / doubao / custom
+  llm_base_url: string;      // 例 https://dashscope.aliyuncs.com/compatible-mode/v1
+  llm_api_key: string;
+  llm_model: string;         // 例 qwen-plus / doubao-seed-2-1-pro-260915
+  llm_timeout_ms: number;
+  temperature: number;
+  // HA REST API
+  ha_base_url: string;       // 例 http://homeassistant.local:8123
+  ha_token: string;          // HA 长期访问令牌（Bearer）
+  entity_ttl_ms: number;     // 实体列表缓存时长
+  // 兼容旧 webhook（规则引擎 fallback 用）
+  ha_url: string;
+  legacy_token: string;
+  mode: 'llm' | 'rule';      // llm=大模型决策（默认），rule=关键词规则
+  dedup_window_ms: number;
+  wake_required: boolean;
+  // v1.4.0 语音闭环（智能音箱插件 miot）
+  songloft_base_url: string; // 例 http://songloft.local:58091
+  songloft_token: string;    // Songloft 永久访问 Token，用于 interrupt / tts
+  interrupt_xiaoai: boolean; // 控制意图命中后打断小爱默认回答
+  voice_feedback: boolean;   // HA 执行后用音箱播报反馈
+}
+const DEFAULT_CONFIG: BridgeConfig = {
+  enabled: true,
+  llm_provider: 'qwen',
+  llm_base_url: '',
+  llm_api_key: '',
+  llm_model: '',
+  llm_timeout_ms: 20000,
+  temperature: 0,
+  ha_base_url: 'http://homeassistant.local:8123',
+  ha_token: '',
+  entity_ttl_ms: 300000,
+  ha_url: '',
+  legacy_token: '',
+  mode: 'llm',
+  dedup_window_ms: 4000,
+  wake_required: false,
+  songloft_base_url: 'http://songloft.local:58091',
+  songloft_token: '',
+  interrupt_xiaoai: true,
+  voice_feedback: true,
+};
+const STORAGE_KEY = 'ha_bridge_cfg';
+
+async function loadConfig(): Promise<BridgeConfig> {
+  let cfg: BridgeConfig;
+  try {
+    const stored = await songloft.storage.get(STORAGE_KEY) as Partial<BridgeConfig> | null;
+    cfg = { ...DEFAULT_CONFIG, ...(stored && typeof stored === 'object' ? stored : {}) };
+  } catch {
+    cfg = { ...DEFAULT_CONFIG };
+  }
+  // 预设厂商：base/model 未填时自动带出
+  const preset = PROVIDER_PRESETS[cfg.llm_provider];
+  if (preset && cfg.llm_provider !== 'custom') {
+    if (!cfg.llm_base_url) cfg.llm_base_url = preset.base;
+    if (!cfg.llm_model) cfg.llm_model = preset.model;
+  }
+  return cfg;
+}
+
+// ============ HA 实体列表（实时拉取 + 缓存）============
+interface HaEntity {
+  entity_id: string;
+  friendly_name: string;
+  domain: string;
+}
+const CONTROL_DOMAINS = new Set([
+  'light', 'cover', 'climate', 'fan', 'switch', 'media_player',
+  'button', 'scene', 'script', 'input_boolean', 'valve',
+  'water_heater', 'vacuum', 'lock', 'humidifier',
+]);
+let entityCache: { list: HaEntity[]; ts: number } | null = null;
+
+function parseBody(body: unknown): any {
+  if (typeof body === 'string') return JSON.parse(body);
+  if (body instanceof Uint8Array) return JSON.parse(String.fromCharCode.apply(null, Array.from(body)));
+  return body;
+}
+
+async function fetchEntities(cfg: BridgeConfig, force = false): Promise<HaEntity[]> {
+  if (!force && entityCache && Date.now() - entityCache.ts < cfg.entity_ttl_ms) {
+    return entityCache.list;
+  }
+  if (!cfg.ha_token) throw new Error('HA 长期令牌未配置（ha_token）');
+  const resp = await fetch(`${cfg.ha_base_url}/api/states`, {
+    headers: { Authorization: `Bearer ${cfg.ha_token}`, 'X-Fetch-Timeout-Ms': '12000' },
+  });
+  if (!resp.ok) throw new Error(`HA /api/states HTTP ${resp.status}`);
+  const states = await resp.json() as any[];
+  const list: HaEntity[] = [];
+  for (const s of states) {
+    const domain = String(s?.entity_id || '').split('.')[0];
+    if (!CONTROL_DOMAINS.has(domain)) continue;
+    const friendly = String(s?.attributes?.friendly_name || String(s?.entity_id || '').split('.').slice(1).join('.'));
+    list.push({ entity_id: s.entity_id, friendly_name: friendly, domain });
+  }
+  entityCache = { list, ts: Date.now() };
+  songloft.log.info(`[HAVB] 实体列表已刷新，可控实体 ${list.length} 个`);
+  return list;
+}
+
+// ============ LLM 意图解析 ============
+interface LlmCommand {
+  entity_id: string;
+  domain: string;
+  service: string;
+  service_data: Record<string, unknown>;
+  confidence: number;
+  reason: string;
+}
+
+function buildSystemPrompt(entities: HaEntity[]): string {
+  const lines = entities.map(e => `${e.entity_id} | ${e.friendly_name}`).join('\n');
+  return `你是 Home Assistant 智能家居语音控制解析器。用户说一句中文，你从下面的设备列表中选出要控制的设备，输出严格 JSON。
+
+只输出一个 JSON 对象，不要任何解释文字、不要 markdown 代码块。格式：
+{"entity_id":"...","domain":"...","service":"...","service_data":{},"confidence":0.9,"reason":"..."}
+
+硬性规则：
+1. entity_id 必须来自下面的设备列表，禁止编造或改写。若没有合适设备，entity_id 填空字符串。
+2. domain 必须与 entity_id 中"."前面的部分一致。
+3. service 从这些里选：
+   - light: turn_on / turn_off / toggle（亮度用 turn_on 且 service_data 带 brightness_pct: 0-100）
+   - cover: open_cover / close_cover / stop_cover / set_cover_position（位置用 position: 0-100，0=全关 100=全开）
+   - climate: turn_on / turn_off / set_temperature（带 temperature: 16-32）
+   - fan: turn_on / turn_off / set_percentage（带 percentage: 0-100）
+   - water_heater: turn_on / turn_off / set_temperature（带 temperature: 35-65；"燃气热水器"/"热水器"属于此域）
+   - switch / input_boolean: turn_on / turn_off / toggle
+   - media_player: media_play / media_pause / media_stop / volume_set（带 volume_level: 0-1）
+   - scene / script / button: turn_on
+4. service_data 放参数，如 {"brightness_pct":50}、{"position":30}、{"temperature":26}。无参数用 {}。
+   注意 HA 的真实服务名是 cover.set_cover_position，不是 set_position；light 调亮度是 turn_on + brightness_pct，不是 set_brightness。
+5. 若不是家电控制意图（闲聊、音乐播放、查天气、定时器等），输出 {"entity_id":"","domain":"","service":"","service_data":{},"confidence":0,"reason":"非控制意图"}。
+6. confidence 取值 0-1。设备名不确定时不要猜，confidence 给低分并 entity_id 留空。
+7. "调暗一点/亮一点"这类相对调整：亮度可给默认 30 / 80，并在 reason 说明。
+8. 中文数字请转成阿拉伯数字。
+
+可控设备列表（entity_id | 名称）：
+${lines}`;
+}
+
+async function parseWithLLM(text: string, cfg: BridgeConfig, entities: HaEntity[]): Promise<LlmCommand | null> {
+  if (!cfg.llm_base_url || !cfg.llm_api_key || !cfg.llm_model) {
+    throw new Error('LLM 未配置完整（llm_base_url / llm_api_key / llm_model）');
+  }
+  const body: any = {
+    model: cfg.llm_model,
+    messages: [
+      { role: 'system', content: buildSystemPrompt(entities) },
+      { role: 'user', content: text },
+    ],
+    temperature: cfg.temperature ?? 0,
+    stream: false,
+  };
+  // 关闭深度思考：语音控制要快，思考模式又慢又贵
+  if (cfg.llm_provider === 'doubao') {
+    body.thinking = { type: 'disabled' };
+  } else if (cfg.llm_provider === 'qwen') {
+    body.enable_thinking = false;
+  }
+  // 优先请求 JSON 模式；部分兼容 API 不支持 response_format，失败后去掉重试
+  let resp = await fetch(`${cfg.llm_base_url}/chat/completions`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${cfg.llm_api_key}`,
+      'X-Fetch-Timeout-Ms': String(cfg.llm_timeout_ms),
+    },
+    body: JSON.stringify({ ...body, response_format: { type: 'json_object' } }),
+  });
+  if (!resp.ok) {
+    const detail = (await resp.text().catch(() => '')).slice(0, 200);
+    if (resp.status === 400 || resp.status === 422) {
+      resp = await fetch(`${cfg.llm_base_url}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.llm_api_key}`, 'X-Fetch-Timeout-Ms': String(cfg.llm_timeout_ms) },
+        body: JSON.stringify(body),
+      });
+      if (!resp.ok) throw new Error(`LLM HTTP ${resp.status}: ${(await resp.text().catch(() => '')).slice(0, 200)}`);
+    } else {
+      throw new Error(`LLM HTTP ${resp.status}: ${detail}`);
+    }
+  }
+  const data = await resp.json() as any;
+  let content = String(data?.choices?.[0]?.message?.content || '').trim();
+  content = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
+  if (!content) return null;
+  let cmd: LlmCommand;
+  try {
+    cmd = JSON.parse(content) as LlmCommand;
+  } catch {
+    // 尝试从文本里截取第一个 JSON 对象
+    const m = content.match(/\{[\s\S]*\}/);
+    if (!m) return null;
+    try { cmd = JSON.parse(m[0]) as LlmCommand; } catch { return null; }
+  }
+  if (!cmd.entity_id || !cmd.domain || !cmd.service) return null;
+  if (typeof cmd.confidence === 'number' && cmd.confidence < 0.5) return null;
+  // 校验 entity_id 必须在列表内（防幻觉）
+  if (!entities.some(e => e.entity_id === cmd.entity_id)) return null;
+  if (!cmd.domain) cmd.domain = cmd.entity_id.split('.')[0];
+  if (!cmd.service_data || typeof cmd.service_data !== 'object') cmd.service_data = {};
+  return cmd;
+}
+
+async function callHAService(cmd: LlmCommand, cfg: BridgeConfig): Promise<boolean> {
+  const url = `${cfg.ha_base_url}/api/services/${cmd.domain}/${cmd.service}`;
+  const payload = { entity_id: cmd.entity_id, ...cmd.service_data };
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.ha_token}`, 'X-Fetch-Timeout-Ms': '12000' },
+      body: JSON.stringify(payload),
+    });
+    const txt = (await resp.text().catch(() => '')).slice(0, 200);
+    songloft.log.info(`[HAVB] HA service ${cmd.domain}.${cmd.service} ${cmd.entity_id} -> ${resp.status} ${txt}`);
+    return resp.ok;
+  } catch (e) {
+    songloft.log.warn(`[HAVB] HA service 调用失败: ${String(e)}`);
+    return false;
+  }
+}
+
+// ============ v1.4.0：小爱回答打断 + 语音反馈 ============
+interface VoiceTarget { account_id: string; device_id: string; device_name?: string; }
+
+async function callMiot(endpoint: 'interrupt' | 'tts', payload: Record<string, unknown>, cfg: BridgeConfig): Promise<{ ok: boolean; status: number; body: string }> {
+  if (!cfg.songloft_token) return { ok: false, status: 0, body: 'Songloft token 未配置' };
+  const base = String(cfg.songloft_base_url || '').replace(/\/$/, '');
+  const url = `${base}/api/v1/jsplugin/miot/mina/${endpoint}`;
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.songloft_token}`,
+        'X-Fetch-Timeout-Ms': '15000',
+      },
+      body: JSON.stringify(payload),
+    });
+    const txt = (await resp.text().catch(() => '')).slice(0, 300);
+    songloft.log.info(`[HAVB] miot/${endpoint} -> HTTP ${resp.status} ${txt}`);
+    return { ok: resp.ok, status: resp.status, body: txt };
+  } catch (e) {
+    songloft.log.warn(`[HAVB] miot/${endpoint} 调用失败: ${String(e)}`);
+    return { ok: false, status: 0, body: String(e) };
+  }
+}
+
+async function interruptXiaoai(target: VoiceTarget, cfg: BridgeConfig): Promise<boolean> {
+  if (!cfg.interrupt_xiaoai) return false;
+  if (!target.account_id || !target.device_id) return false;
+  const r = await callMiot('interrupt', { account_id: target.account_id, device_id: target.device_id }, cfg);
+  if (r.ok) stat.interrupted++;
+  return r.ok;
+}
+
+function entityName(entities: HaEntity[], entity_id: string): string {
+  const hit = entities.find(e => e.entity_id === entity_id);
+  if (hit) return hit.friendly_name;
+  const tail = String(entity_id || '').split('.').slice(1).join('.');
+  return tail || '设备';
+}
+
+function feedbackText(cmd: LlmCommand, name: string, ok: boolean): string {
+  if (!ok) return `${name}控制失败，请稍后再试`;
+  const d = cmd.service_data || {};
+  const num = (v: unknown) => (typeof v === 'number' || typeof v === 'string') && v !== '' ? String(v) : '';
+  if (cmd.domain === 'light' && num(d.brightness_pct)) return `已将${name}亮度设为${d.brightness_pct}%`;
+  if (cmd.domain === 'fan' && num(d.percentage)) return `已将${name}风速设为${d.percentage}%`;
+  switch (cmd.service) {
+    case 'turn_on': return `已打开${name}`;
+    case 'turn_off': return `已关闭${name}`;
+    case 'toggle': return `已切换${name}`;
+    case 'open_cover': return `已打开${name}`;
+    case 'close_cover': return `已关闭${name}`;
+    case 'stop_cover': return `已停止${name}`;
+    case 'set_cover_position': return `已将${name}调到${d.position}%`;
+    case 'set_temperature': return `已将${name}调到${d.temperature}度`;
+    case 'media_play': return `已播放${name}`;
+    case 'media_pause': return `已暂停${name}`;
+    case 'media_stop': return `已停止${name}`;
+    case 'volume_set': return `已将${name}音量调整为${Math.round(Number(d.volume_level || 0) * 100)}%`;
+    case 'start': return `已启动${name}`;
+    case 'stop': return `已停止${name}`;
+    case 'return_to_base': return `已让${name}回充`;
+    case 'lock': return `已锁定${name}`;
+    case 'unlock': return `已解锁${name}`;
+    default: return `已执行${name}控制`;
+  }
+}
+
+async function speakFeedback(cmd: LlmCommand, name: string, ok: boolean, target: VoiceTarget, cfg: BridgeConfig): Promise<void> {
+  if (!cfg.voice_feedback) return;
+  if (!target.account_id || !target.device_id) return;
+  const text = feedbackText(cmd, name, ok);
+  const r = await callMiot('tts', { account_id: target.account_id, device_id: target.device_id, text }, cfg);
+  if (r.ok) stat.feedback++;
+}
+
+// ============ 关键词规则引擎（LLM 不可用时兜底）============
+interface HaCommand {
+  domain: string;
+  service: string;
+  device: string;
+  value: string;
+  entity_id?: string;       // v1.3.0：命中实体列表后直接带上，优先走 HA REST API
+  service_data?: Record<string, unknown>;
+}
+interface ParseResult { command: HaCommand | null; reason: string; }
+const WAKE_WORDS = ['小爱同学', '小爱', '小智', '你好小爱'];
+const DOMAIN_KEYWORDS: Array<{ domain: string; words: string[] }> = [
+  { domain: 'light', words: ['灯', '灯光', '照明', '台灯', '吊灯', '吸顶灯', '射灯', '氛围灯', '夜灯'] },
+  { domain: 'cover', words: ['窗帘', '卷帘', '百叶', '遮阳'] },
+  { domain: 'climate', words: ['空调', '冷气', '暖气', '温度', '制冷', '制热'] },
+  // v1.3.0：燃气热水器 / 电热水器 都属于 HA 的 water_heater 域，必须排在 switch 之前
+  { domain: 'water_heater', words: ['燃气热水器', '电热水器', '热水器', '洗澡水', '沐浴'] },
+  { domain: 'fan', words: ['风扇', '电风扇', '循环扇', '换气扇'] },
+  { domain: 'switch', words: ['插座', '开关', '排插', '电源'] },
+  { domain: 'media_player', words: ['电视', '音响', '音箱', '播放器', '投影'] },
+];
+const MUSIC_HINTS = ['播放', '唱歌', '听歌', '下一首', '上一首', '切歌', '音量', '歌单', '音乐'];
+const ROOM_WORDS = ['客厅', '卧室', '主卧', '次卧', '书房', '厨房', '餐厅', '卫生间', '浴室', '阳台', '走廊', '玄关', '儿童房', '床头', '沙发'];
+const CN_DIGITS: Record<string, number> = { 零:0, 一:1, 二:2, 两:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9 };
+function cnToNumber(s: string): number | null {
+  if (/^\d+$/.test(s)) return parseInt(s, 10);
+  if (s === '十') return 10;
+  if (s.includes('十')) {
+    const parts = s.split('十');
+    return (parts[0] ? (CN_DIGITS[parts[0]] ?? 1) : 1) * 10 + (parts[1] ? (CN_DIGITS[parts[1]] ?? 0) : 0);
+  }
+  if (s.length === 1 && CN_DIGITS[s] !== undefined) return CN_DIGITS[s];
+  return null;
+}
+
+// v1.3.0：把口语设备名映射到 HA 实体列表，解决关键词表覆盖不全的问题
+function normalizeName(s: unknown): string {
+  return String(s || '').replace(/[的\s（）()]/g, '').toLowerCase();
+}
+function resolveRuleEntity(text: string, domain: string, device: string, entities?: HaEntity[]): HaEntity | undefined {
+  if (!entities || entities.length === 0) return undefined;
+  const candidates = entities.filter(e => e.domain === domain);
+  if (candidates.length === 0) return undefined;
+  const dev = normalizeName(device);
+  const raw = normalizeName(text);
+  // 1) 名称完全相等最可靠
+  let hit = candidates.find(e => normalizeName(e.friendly_name) === dev)
+         || candidates.find(e => normalizeName(e.friendly_name) === raw);
+  if (hit) return hit;
+  // 2) 包含关系：优先名字更长的具体设备，避免"热水器"误命中模糊项
+  const scored = candidates
+    .map(e => {
+      const f = normalizeName(e.friendly_name);
+      let score = 0;
+      if (dev && (f.includes(dev) || dev.includes(f))) score = Math.min(f.length, dev.length) + (f === dev ? 1000 : 0);
+      if (raw && f && f.includes(raw)) score = Math.max(score, raw.length + 100);
+      return { e, score };
+    })
+    .filter(x => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+  return scored[0]?.e;
+}
+function buildRuleServiceData(cmd: HaCommand): Record<string, unknown> {
+  const v = Number(cmd.value);
+  if (cmd.domain === 'light' && cmd.service === 'set_brightness') {
+    return { brightness_pct: Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 80 };
+  }
+  if (cmd.domain === 'cover' && cmd.service === 'set_position' && Number.isFinite(v)) {
+    return { position: Math.max(0, Math.min(100, v)) };
+  }
+  if (cmd.domain === 'climate' && cmd.service === 'set_temperature' && Number.isFinite(v)) {
+    return { temperature: Math.max(16, Math.min(32, v)) };
+  }
+  if (cmd.domain === 'water_heater' && cmd.service === 'set_temperature' && Number.isFinite(v)) {
+    return { temperature: Math.max(35, Math.min(65, v)) };
+  }
+  if (cmd.domain === 'fan' && cmd.service === 'set_percentage' && Number.isFinite(v)) {
+    return { percentage: Math.max(0, Math.min(100, v)) };
+  }
+  return {};
+}
+// 规则结果 -> LLM 同构命令，便于统一走 HA REST API
+function ruleToCommand(parsed: ParseResult): LlmCommand | null {
+  const c = parsed.command;
+  if (!c?.entity_id) return null;
+  let service = c.service;
+  // HA 真实服务名修正
+  if (c.domain === 'light' && service === 'set_brightness') service = 'turn_on';
+  if (c.domain === 'cover' && service === 'set_position') service = 'set_cover_position';
+  return {
+    entity_id: c.entity_id,
+    domain: c.domain,
+    service,
+    service_data: c.service_data || {},
+    confidence: 0.8,
+    reason: parsed.reason,
+  };
+}
+async function entitiesForRule(cfg: BridgeConfig): Promise<HaEntity[]> {
+  if (entityCache && Date.now() - entityCache.ts < cfg.entity_ttl_ms) return entityCache.list;
+  try { return await fetchEntities(cfg); } catch { return entityCache?.list || []; }
+}
+
+function parseRule(raw: string, entities?: HaEntity[]): ParseResult {
+  let text = raw;
+  for (const w of WAKE_WORDS) while (text.startsWith(w)) text = text.slice(w.length);
+  text = text.replace(/[，,。！!？?\s]/g, '');
+  if (!text) return { command: null, reason: 'empty' };
+  if (MUSIC_HINTS.some(h => text.includes(h)) && !text.includes('灯') && !text.includes('窗帘')) return { command: null, reason: 'music-intent' };
+  let domain = '';
+  for (const item of DOMAIN_KEYWORDS) if (item.words.some(w => text.includes(w))) { domain = item.domain; break; }
+  if (!domain) return { command: null, reason: 'no-device-domain' };
+  let room = '';
+  for (const r of ROOM_WORDS) if (text.includes(r)) { room = r; break; }
+  let devWord = '';
+  for (const item of DOMAIN_KEYWORDS) {
+    if (item.domain !== domain) continue;
+    const sorted = [...item.words].sort((a, b) => b.length - a.length);
+    for (const w of sorted) if (text.includes(w)) { devWord = w; break; }
+    if (devWord) break;
+  }
+  const device = room && !devWord.includes(room) ? room + devWord : (devWord || room);
+  let value = '';
+  let num: number | null = null;
+  const vague = /调暗|暗一点|暗点|调亮|亮一点|亮点|调低|调高/.test(text);
+  if (/一半|半开|开半/.test(text)) num = 50;
+  else if (!vague) {
+    const pct = text.match(/百分之\s*([零一二两三四五六七八九十\d]+)|\b(\d+)\s*%/);
+    if (pct) num = cnToNumber(pct[1] || pct[2] || '');
+    else { const n = text.match(/([零一二两三四五六七八九十]+|\d+)/); if (n) num = cnToNumber(n[1]); }
+  }
+  if (num !== null) {
+    if (domain === 'climate' && /度|调|设|到/.test(text)) value = String(Math.max(16, Math.min(32, num)));
+    else if (domain === 'water_heater' && /度|调|设|到/.test(text)) value = String(Math.max(35, Math.min(65, num)));
+    else if (domain === 'light' && /调|设|亮度|到|百分之/.test(text)) value = String(Math.max(0, Math.min(100, num)));
+    else if (domain === 'cover' && /到|开|关|半|位置/.test(text)) value = String(Math.max(0, Math.min(100, num)));
+  }
+  const hasOpen = /打开|开灯|开启|通电|开一下|开下/.test(text);
+  const hasClose = /关闭|关掉|关灯|关上|断电|关一下|关下/.test(text);
+  const hasStop = /停|停止|停下/.test(text);
+  const hasDim = /调暗|暗一点|暗点|调低/.test(text);
+  const hasBright = /调亮|亮一点|亮点|调高/.test(text);
+  let service = '';
+  if (domain === 'light') {
+    if (value !== '' && /调|设|亮度|到/.test(text)) service = 'set_brightness';
+    else if (hasDim || hasBright) service = 'set_brightness';
+    else if (hasClose) service = 'turn_off';
+    else if (hasOpen) service = 'turn_on';
+    else service = 'turn_on';
+    if (service === 'set_brightness' && value === '') value = hasDim ? '30' : '80';
+  } else if (domain === 'cover') {
+    if (value !== '') service = 'set_position';
+    else if (hasStop) service = 'stop_cover';
+    else if (/打开|拉开|升起|全开/.test(text)) service = 'open_cover';
+    else if (/关闭|拉上|降下|合上|全关/.test(text)) service = 'close_cover';
+  } else if (domain === 'climate') {
+    if (value !== '' && /设|调|度|到/.test(text)) service = 'set_temperature';
+    else if (hasClose) service = 'turn_off';
+    else if (hasOpen) service = 'turn_on';
+  } else if (domain === 'water_heater') {
+    if (value !== '' && /设|调|度|到/.test(text)) service = 'set_temperature';
+    else if (hasClose) service = 'turn_off';
+    else if (hasOpen) service = 'turn_on';
+  } else if (domain === 'fan' || domain === 'switch') {
+    if (hasClose) service = 'turn_off';
+    else if (hasOpen) service = 'turn_on';
+  } else if (domain === 'media_player') {
+    if (/暂停/.test(text)) service = 'media_pause';
+    else if (/停止/.test(text)) service = 'media_stop';
+    else if (/播放/.test(text)) service = 'media_play';
+    else service = 'turn_on';
+  }
+  if (!service) return { command: null, reason: 'no-service' };
+  const cmd: HaCommand = { domain, service, device, value };
+  const hit = resolveRuleEntity(text, domain, device, entities);
+  if (hit) {
+    cmd.entity_id = hit.entity_id;
+    cmd.service_data = buildRuleServiceData(cmd);
+  }
+  return { command: cmd, reason: 'ok' };
+}
+async function callLegacyWebhook(cmd: HaCommand, cfg: BridgeConfig): Promise<boolean> {
+  const payload = { token: cfg.legacy_token, domain: cmd.domain, service: cmd.service, device: cmd.device, value: cmd.value, entity_id: cmd.entity_id || '' };
+  try {
+    const resp = await fetch(cfg.ha_url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Fetch-Timeout-Ms': '8000' },
+      body: JSON.stringify(payload),
+    });
+    songloft.log.info(`[HAVB] legacy webhook -> HTTP ${resp.status}`);
+    return resp.ok;
+  } catch (e) { songloft.log.warn(`[HAVB] legacy webhook 失败: ${String(e)}`); return false; }
+}
+
+// ============ 去重 ============
+const seen = new Map<string, number>();
+function isDuplicate(key: string, windowMs: number): boolean {
+  const now = Date.now();
+  for (const [k, ts] of seen) if (now - ts > windowMs * 2) seen.delete(k);
+  const last = seen.get(key);
+  if (last !== undefined && now - last < windowMs) return true;
+  seen.set(key, now);
+  return false;
+}
+
+let stat = { received: 0, parsed: 0, forwarded: 0, skipped: 0, llm: 0, ruleFallback: 0, ruleDirect: 0, interrupted: 0, feedback: 0, failed: 0 };
+
+// ============ HTTP 端点 ============
+function json(obj: unknown, status = 200): HTTPResponse {
+  return { status, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify(obj) } as HTTPResponse;
+}
+function extractQuestions(body: any): Array<{ q: string; key: string; target: VoiceTarget }> {
+  const out: Array<{ q: string; key: string; target: VoiceTarget }> = [];
+  const target: VoiceTarget = {
+    account_id: String(body?.account_id ?? ''),
+    device_id: String(body?.device_id ?? ''),
+    device_name: String(body?.device_name ?? ''),
+  };
+  const msgs = Array.isArray(body?.messages) ? body.messages : [];
+  for (const m of msgs) {
+    const answers = m?.message?.response?.answer;
+    if (!Array.isArray(answers)) continue;
+    const ts = m?.message?.timestamp_ms ?? '';
+    const itemTarget: VoiceTarget = {
+      account_id: String(m?.account_id ?? target.account_id),
+      device_id: String(m?.device_id ?? target.device_id),
+      device_name: String(m?.device_name ?? target.device_name),
+    };
+    for (let i = 0; i < answers.length; i++) {
+      const q = answers[i]?.question;
+      if (typeof q === 'string' && q.trim()) out.push({ q: q.trim(), key: `${ts}#${i}`, target: itemTarget });
+    }
+  }
+  if (out.length === 0 && typeof body?.question === 'string' && body.question.trim()) {
+    out.push({ q: body.question.trim(), key: String(body?.timestamp_ms ?? Date.now()), target });
+  }
+  return out;
+}
+function mask(s: string): string { return s ? `${s.slice(0, 6)}…${s.slice(-4)}` : '(未配置)'; }
+
+// 给前端配置页回显用的脱敏副本：所有密钥只显示掩码，避免泄露
+function publicConfig(cfg: BridgeConfig) {
+  return {
+    ...cfg,
+    llm_api_key: mask(cfg.llm_api_key),
+    ha_token: mask(cfg.ha_token),
+    songloft_token: mask(cfg.songloft_token),
+    legacy_token: mask(cfg.legacy_token),
+  };
+}
+
+// 处理单条语音的核心流程
+async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { account_id: '', device_id: '' }): Promise<any> {
+  if (cfg.wake_required && !WAKE_WORDS.some(w => q.startsWith(w))) {
+    return { action: 'skip', reason: 'no-wake-word' };
+  }
+  // v1.4.0：先用极快的规则判断是不是控制意图，命中就立刻打断小爱默认回答，
+  // 不等 LLM（LLM 可能耗时 1-3 秒，晚打断容易出现两段回答叠在一起）。
+  let interrupted = false;
+  if (parseRule(q).command) {
+    interrupted = await interruptXiaoai(target, cfg);
+  }
+
+  let llmEntities: HaEntity[] = [];
+  if (cfg.mode === 'llm' && cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model && cfg.ha_token) {
+    try {
+      llmEntities = await fetchEntities(cfg);
+      const cmd = await parseWithLLM(q, cfg, llmEntities);
+      if (cmd) {
+        if (!interrupted) interrupted = await interruptXiaoai(target, cfg);
+        const ok = await callHAService(cmd, cfg);
+        await speakFeedback(cmd, entityName(llmEntities, cmd.entity_id), ok, target, cfg);
+        return { action: ok ? 'forwarded' : 'ha-error', engine: 'llm', command: cmd, interrupted, feedback: cfg.voice_feedback };
+      }
+      // v1.3.0：LLM 返回"无意图"不等于放弃，继续用规则兜底（例如新设备未写进提示词）
+      songloft.log.info(`[HAVB] LLM 未给出可执行命令，转入规则兜底: ${q}`);
+    } catch (e) {
+      songloft.log.warn(`[HAVB] LLM 链路失败，回退规则引擎: ${String(e)}`);
+    }
+    stat.ruleFallback++;
+  }
+  const entities = llmEntities.length ? llmEntities : await entitiesForRule(cfg);
+  const parsed = parseRule(q, entities);
+  if (!parsed.command) return { action: 'skip', reason: parsed.reason, engine: 'rule' };
+  // 命中实体列表后优先直连 HA，不依赖旧 webhook 自动化是否支持该 domain
+  const direct = ruleToCommand(parsed);
+  if (direct) {
+    stat.ruleDirect++;
+    if (!interrupted) interrupted = await interruptXiaoai(target, cfg);
+    const ok = await callHAService(direct, cfg);
+    await speakFeedback(direct, entityName(entities, direct.entity_id), ok, target, cfg);
+    return { action: ok ? 'forwarded' : 'ha-error', engine: 'rule-direct', command: parsed.command, entity_id: direct.entity_id, interrupted, feedback: cfg.voice_feedback };
+  }
+  if (!interrupted) interrupted = await interruptXiaoai(target, cfg);
+  const ok = await callLegacyWebhook(parsed.command, cfg);
+  const pseudo: LlmCommand = {
+    entity_id: '', domain: parsed.command.domain, service: parsed.command.service,
+    service_data: buildRuleServiceData(parsed.command), confidence: 0.8, reason: parsed.reason,
+  };
+  await speakFeedback(pseudo, parsed.command.device, ok, target, cfg);
+  return { action: ok ? 'forwarded' : 'ha-error', engine: 'rule', command: parsed.command, interrupted, feedback: cfg.voice_feedback };
+}
+
+async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
+  const p = req.path;
+  const method = req.method;
+
+  if (method === 'GET' && (p === '/status' || p === '/')) {
+    const cfg = await loadConfig();
+    return json({
+      plugin: 'ha-voice-bridge',
+      displayName: 'HA语音桥接',
+      version: '1.4.1',
+      enabled: cfg.enabled,
+      mode: cfg.mode,
+      config: publicConfig(cfg),
+      voice: {
+        interruptXiaoai: cfg.interrupt_xiaoai,
+        feedback: cfg.voice_feedback,
+        songloftConfigured: !!cfg.songloft_token,
+        base: cfg.songloft_base_url,
+      },
+      llm: {
+        provider: cfg.llm_provider,
+        providerName: PROVIDER_PRESETS[cfg.llm_provider]?.name || '自定义',
+        base: cfg.llm_base_url,
+        model: cfg.llm_model,
+        key: mask(cfg.llm_api_key),
+        configured: !!(cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model),
+      },
+      ha: { base: cfg.ha_base_url, token: mask(cfg.ha_token), configured: !!cfg.ha_token },
+      entityCached: entityCache ? entityCache.list.length : 0,
+      stat,
+      endpoints: ['POST /incoming', 'POST /test', 'POST /entities', 'POST /config'],
+    });
+  }
+
+  if (method === 'POST' && p === '/config') {
+    try {
+      const body = parseBody(req.body) || {};
+      const cur = await loadConfig();
+      const patch: Record<string, unknown> = { ...body };
+      // 前端回显的是掩码值：原样提交表示"保持原密钥不变"，不写回存储
+      for (const key of ['llm_api_key', 'ha_token', 'songloft_token', 'legacy_token']) {
+        const value = patch[key];
+        const current = (cur as any)[key] as string;
+        if (typeof value === 'string' && value === mask(current)) delete patch[key];
+      }
+      const merged = { ...cur, ...patch };
+      await songloft.storage.set(STORAGE_KEY, merged);
+      entityCache = null; // 配置变更后强制刷新实体
+      return json({ ok: true, config: publicConfig(await loadConfig()) });
+    } catch (e) { return json({ ok: false, error: String(e) }, 400); }
+  }
+
+  if (method === 'POST' && p === '/entities') {
+    try {
+      const body = req.body ? parseBody(req.body) : {};
+      const cfg = await loadConfig();
+      const list = await fetchEntities(cfg, !!body.force);
+      return json({ ok: true, count: list.length, entities: list });
+    } catch (e) { return json({ ok: false, error: String(e) }, 400); }
+  }
+
+  if (method === 'POST' && p === '/test') {
+    try {
+      const body = parseBody(req.body);
+      const text = String(body.text || '');
+      const cfg = await loadConfig();
+      let detail: any = { text, mode: cfg.mode };
+      let testEntities: HaEntity[] = [];
+      const llmConfigured = !!(cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model && cfg.ha_token);
+      if (cfg.mode === 'llm' && llmConfigured) {
+        try {
+          testEntities = await fetchEntities(cfg);
+          const cmd = await parseWithLLM(text, cfg, testEntities);
+          detail.llm = cmd || { note: '无控制意图或置信度不足，已继续尝试规则兜底' };
+          detail.entityCount = testEntities.length;
+        } catch (e) { detail.llmError = String(e); }
+      } else {
+        const missing: string[] = [];
+        if (cfg.mode !== 'llm') missing.push('当前为规则模式');
+        if (!cfg.llm_base_url || !cfg.llm_api_key || !cfg.llm_model) missing.push('LLM API Key / 模型');
+        if (!cfg.ha_token) missing.push('HA 长期令牌');
+        detail.llm = { note: `LLM 未启用（${missing.join('、')}），本次只跑规则兜底` };
+      }
+      if (!testEntities.length) testEntities = await entitiesForRule(cfg);
+      detail.rule = parseRule(text, testEntities);
+      if (detail.rule.command?.entity_id) {
+        detail.ruleDirect = ruleToCommand(detail.rule);
+      }
+      return json(detail);
+    } catch (e) { return json({ ok: false, error: String(e) }, 400); }
+  }
+
+  if (method === 'POST' && (p === '/incoming' || p === '/webhook')) {
+    let body: any;
+    try { body = parseBody(req.body); } catch { return json({ ok: false, error: 'invalid json' }, 400); }
+    const cfg = await loadConfig();
+    if (!cfg.enabled) return json({ ok: true, skipped: 'disabled' });
+    const items = extractQuestions(body);
+    const results: any[] = [];
+    for (const item of items) {
+      stat.received++;
+      if (isDuplicate(item.key, cfg.dedup_window_ms)) {
+        stat.skipped++;
+        results.push({ q: item.q, action: 'duplicate' });
+        continue;
+      }
+      const r = await handleOne(item.q, cfg, item.target);
+      if (r.action === 'forwarded') { stat.parsed++; stat.forwarded++; if (r.engine === 'llm') stat.llm++; }
+      else if (r.action === 'ha-error') { stat.failed++; }
+      else { stat.skipped++; }
+      results.push({ q: item.q, ...r });
+    }
+    return json({ ok: true, results });
+  }
+
+  return json({ ok: false, error: 'not found' }, 404);
+}
+
+globalThis.onInit = async function (): Promise<void> {
+  songloft.log.info('[HAVB] HA语音桥接 v1.4.1 initialized (LLM + 实体感知规则兜底 + 小爱打断/语音反馈)');
+};
+globalThis.onDeinit = async function (): Promise<void> {
+  songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
+};
+globalThis.onHTTPRequest = onHTTPRequest;
