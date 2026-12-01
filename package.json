@@ -1,0 +1,15 @@
+{
+  "name": "ha-voice-bridge",
+  "version": "1.4.1",
+  "description": "HA语音桥接：LLM 驱动的轻量 Home Assistant 语音桥接插件（带配置页）",
+  "private": true,
+  "scripts": {
+    "build": "songloft-plugin build",
+    "validate": "songloft-plugin validate"
+  },
+  "devDependencies": {
+    "@songloft/plugin-builder": "^2.13.7",
+    "@songloft/plugin-sdk": "^2.13.8",
+    "typescript": "^5.9.3"
+  }
+}
