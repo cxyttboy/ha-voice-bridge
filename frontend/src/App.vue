@@ -1,0 +1,446 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from 'vue';
+import { apiGet, apiPost, messageOf } from './api';
+
+type Mode = 'llm' | 'rule';
+type Provider = 'qwen' | 'doubao' | 'custom';
+
+interface Preset { name: string; base: string; model: string; hint: string }
+const PRESETS: Record<Provider, Preset> = {
+  qwen: {
+    name: '通义千问（阿里云百炼）',
+    base: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen-plus',
+    hint: '在百炼控制台创建 sk- 开头的 API Key；插件会自动关闭深度思考，响应更快。',
+  },
+  doubao: {
+    name: '豆包（火山方舟）',
+    base: 'https://ark.cn-beijing.volces.com/api/v3',
+    model: 'doubao-seed-2-1-pro-260915',
+    hint: '在火山方舟创建 API Key 并开通该模型；插件会自动关闭思考模式。',
+  },
+  custom: {
+    name: '自定义 OpenAI 兼容 API',
+    base: '',
+    model: '',
+    hint: '填写任意兼容 /chat/completions 的服务地址与模型名。',
+  },
+};
+
+interface FormState {
+  enabled: boolean;
+  mode: Mode;
+  llm_provider: Provider;
+  llm_api_key: string;
+  llm_base_url: string;
+  llm_model: string;
+  llm_timeout_ms: number;
+  temperature: number;
+  ha_base_url: string;
+  ha_token: string;
+  entity_ttl_ms: number;
+  dedup_window_ms: number;
+  wake_required: boolean;
+  ha_url: string;
+  legacy_token: string;
+  songloft_base_url: string;
+  songloft_token: string;
+  interrupt_xiaoai: boolean;
+  voice_feedback: boolean;
+}
+
+const form = reactive<FormState>({
+  enabled: true,
+  mode: 'llm',
+  llm_provider: 'qwen',
+  llm_api_key: '',
+  llm_base_url: PRESETS.qwen.base,
+  llm_model: PRESETS.qwen.model,
+  llm_timeout_ms: 20000,
+  temperature: 0,
+  ha_base_url: 'http://homeassistant.local:8123',
+  ha_token: '',
+  entity_ttl_ms: 300000,
+  dedup_window_ms: 4000,
+  wake_required: false,
+  ha_url: '',
+  legacy_token: '',
+  songloft_base_url: 'http://songloft.local:58091',
+  songloft_token: '',
+  interrupt_xiaoai: true,
+  voice_feedback: true,
+});
+
+const status = ref<any>(null);
+const loading = ref(true);
+const saving = ref(false);
+const testing = ref(false);
+const refreshing = ref(false);
+const toast = ref<{ kind: 'ok' | 'err'; text: string } | null>(null);
+const testText = ref('打开书房空调');
+const testResult = ref<any>(null);
+const entities = ref<any[]>([]);
+const showEntities = ref(false);
+
+const stats = computed(() => {
+  const s = status.value?.stat || {};
+  return [
+    { label: '收到语音', value: s.received ?? 0 },
+    { label: '已执行', value: s.forwarded ?? 0 },
+    { label: '大模型决策', value: s.llm ?? 0 },
+    { label: '规则回退', value: s.ruleFallback ?? 0 },
+    { label: '规则直连', value: s.ruleDirect ?? 0 },
+    { label: '已打断小爱', value: s.interrupted ?? 0 },
+    { label: '语音反馈', value: s.feedback ?? 0 },
+    { label: '已跳过', value: s.skipped ?? 0 },
+    { label: '失败', value: s.failed ?? 0 },
+  ];
+});
+
+// 后端回显的是掩码字符串；"(未配置)"要当成空值处理，不能误判为已配置
+const keyConfigured = ref(false);
+const tokenConfigured = ref(false);
+const songloftTokenConfigured = ref(false);
+const llmReady = computed(() => !!(
+  form.llm_base_url.trim() && form.llm_model.trim() &&
+  (keyConfigured.value || (form.llm_api_key.trim() && !isMasked(form.llm_api_key)))
+));
+const haReady = computed(() => tokenConfigured.value || !!(form.ha_token.trim() && !isMasked(form.ha_token)));
+
+function notify(kind: 'ok' | 'err', text: string) {
+  toast.value = { kind, text };
+  window.setTimeout(() => {
+    if (toast.value?.text === text) toast.value = null;
+  }, 5000);
+}
+
+function isMasked(value: string): boolean {
+  return !value || value === '(未配置)' || value.includes('…');
+}
+
+function onProviderChange() {
+  const preset = PRESETS[form.llm_provider];
+  if (form.llm_provider !== 'custom') {
+    form.llm_base_url = preset.base;
+    form.llm_model = preset.model;
+  } else {
+    form.llm_base_url = '';
+    form.llm_model = '';
+  }
+}
+
+async function loadStatus() {
+  loading.value = true;
+  try {
+    const s = await apiGet('/status');
+    status.value = s;
+    const c: any = s.config || {};
+    form.enabled = c.enabled ?? s.enabled ?? true;
+    form.mode = c.mode ?? s.mode ?? 'llm';
+    form.llm_provider = c.llm_provider ?? s.llm?.provider ?? 'qwen';
+    keyConfigured.value = !!c.llm_api_key && c.llm_api_key !== '(未配置)';
+    tokenConfigured.value = !!c.ha_token && c.ha_token !== '(未配置)';
+    form.llm_api_key = keyConfigured.value ? c.llm_api_key : '';
+    form.llm_base_url = c.llm_base_url ?? s.llm?.base ?? '';
+    form.llm_model = c.llm_model ?? s.llm?.model ?? '';
+    form.llm_timeout_ms = Number(c.llm_timeout_ms ?? 20000);
+    form.temperature = Number(c.temperature ?? 0);
+    form.ha_base_url = c.ha_base_url ?? s.ha?.base ?? 'http://homeassistant.local:8123';
+    form.ha_token = tokenConfigured.value ? c.ha_token : '';
+    form.entity_ttl_ms = Number(c.entity_ttl_ms ?? 300000);
+    form.dedup_window_ms = Number(c.dedup_window_ms ?? 4000);
+    form.wake_required = !!c.wake_required;
+    form.ha_url = c.ha_url ?? '';
+    form.legacy_token = c.legacy_token ?? '';
+    form.songloft_base_url = c.songloft_base_url ?? s.voice?.base ?? 'http://songloft.local:58091';
+    songloftTokenConfigured.value = !!c.songloft_token && c.songloft_token !== '(未配置)';
+    form.songloft_token = songloftTokenConfigured.value ? c.songloft_token : '';
+    form.interrupt_xiaoai = c.interrupt_xiaoai ?? s.voice?.interruptXiaoai ?? true;
+    form.voice_feedback = c.voice_feedback ?? s.voice?.feedback ?? true;
+  } catch (e) {
+    notify('err', `加载状态失败：${messageOf(e)}`);
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function saveConfig() {
+  saving.value = true;
+  try {
+    const payload: any = {
+      enabled: form.enabled,
+      mode: form.mode,
+      llm_provider: form.llm_provider,
+      llm_base_url: form.llm_base_url.trim(),
+      llm_model: form.llm_model.trim(),
+      llm_timeout_ms: Number(form.llm_timeout_ms) || 20000,
+      temperature: Number(form.temperature) || 0,
+      ha_base_url: form.ha_base_url.trim(),
+      entity_ttl_ms: Number(form.entity_ttl_ms) || 300000,
+      dedup_window_ms: Number(form.dedup_window_ms) || 4000,
+      wake_required: form.wake_required,
+      ha_url: form.ha_url.trim(),
+      songloft_base_url: form.songloft_base_url.trim(),
+      interrupt_xiaoai: form.interrupt_xiaoai,
+      voice_feedback: form.voice_feedback,
+    };
+    // 掩码值表示"保持原密钥不变"，不写回后端
+    if (!isMasked(form.llm_api_key)) payload.llm_api_key = form.llm_api_key.trim();
+    if (!isMasked(form.ha_token)) payload.ha_token = form.ha_token.trim();
+    if (!isMasked(form.songloft_token)) payload.songloft_token = form.songloft_token.trim();
+    if (!isMasked(form.legacy_token)) payload.legacy_token = form.legacy_token.trim();
+
+    await apiPost('/config', payload);
+    notify('ok', '配置已保存。实体缓存已清零，下次语音会自动刷新。');
+    await loadStatus();
+  } catch (e) {
+    notify('err', `保存失败：${messageOf(e)}`);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function runTest() {
+  testing.value = true;
+  try {
+    testResult.value = await apiPost('/test', { text: testText.value });
+  } catch (e) {
+    notify('err', `测试失败：${messageOf(e)}`);
+  } finally {
+    testing.value = false;
+  }
+}
+
+async function refreshEntities() {
+  refreshing.value = true;
+  try {
+    const r = await apiPost('/entities', { force: true });
+    entities.value = r.entities || [];
+    showEntities.value = true;
+    notify('ok', `实体列表已刷新：${r.count} 个可控实体`);
+    await loadStatus();
+  } catch (e) {
+    notify('err', `刷新实体失败：${messageOf(e)}`);
+  } finally {
+    refreshing.value = false;
+  }
+}
+
+onMounted(loadStatus);
+</script>
+
+<template>
+  <div class="hb-page">
+    <header class="hb-hero">
+      <div class="hb-brand">
+        <div class="hb-logo">HA</div>
+        <div>
+          <h1>HA语音桥接</h1>
+          <p>小爱音箱语音 → 大模型意图解析 → Home Assistant 设备控制</p>
+        </div>
+      </div>
+      <div class="hb-badges">
+        <span class="hb-badge">v{{ status?.version || '—' }}</span>
+        <span class="hb-badge" :class="form.enabled ? 'ok' : 'warn'">
+          {{ form.enabled ? '已启用' : '已停用' }}
+        </span>
+        <span class="hb-badge" :class="llmReady && haReady ? 'ok' : 'warn'">
+          {{ llmReady && haReady ? '可工作' : '待配置' }}
+        </span>
+      </div>
+    </header>
+
+    <div v-if="toast" class="hb-toast" :class="toast.kind">{{ toast.text }}</div>
+
+    <section class="hb-card">
+      <h2>运行状态</h2>
+      <div v-if="loading" class="hb-hint">正在读取状态…</div>
+      <template v-else>
+        <div class="hb-stats">
+          <div v-for="item in stats" :key="item.label" class="hb-stat">
+            <b>{{ item.value }}</b>
+            <span>{{ item.label }}</span>
+          </div>
+        </div>
+        <p class="hb-hint" style="margin: 12px 0 0">
+          当前模式：<strong>{{ form.mode === 'llm' ? '大模型决策' : '关键词规则' }}</strong>
+          · 实体缓存：{{ status?.entityCached || 0 }} 个
+          · 厂商：{{ PRESETS[form.llm_provider]?.name || '自定义' }}
+          · 模型：{{ form.llm_model || '未设置' }}
+        </p>
+      </template>
+    </section>
+
+    <section class="hb-card">
+      <h2>基础设置</h2>
+      <div class="hb-grid">
+        <div class="hb-field">
+          <label>桥接开关</label>
+          <label class="hb-switch">
+            <input type="checkbox" v-model="form.enabled" />
+            <span>接收并处理智能音箱推送的语音</span>
+          </label>
+        </div>
+        <div class="hb-field">
+          <label for="mode">解析模式</label>
+          <select id="mode" v-model="form.mode">
+            <option value="llm">大模型决策（推荐）</option>
+            <option value="rule">关键词规则（免 API Key）</option>
+          </select>
+        </div>
+      </div>
+    </section>
+
+    <section class="hb-card">
+      <h2>大模型设置</h2>
+      <p class="hb-hint">选择厂商后，服务地址和模型名会自动填好，只需粘贴 API Key。</p>
+      <div class="hb-grid">
+        <div class="hb-field">
+          <label for="provider">服务商预设</label>
+          <select id="provider" v-model="form.llm_provider" @change="onProviderChange">
+            <option value="qwen">通义千问（阿里云百炼）</option>
+            <option value="doubao">豆包（火山方舟）</option>
+            <option value="custom">自定义 OpenAI 兼容 API</option>
+          </select>
+        </div>
+        <div class="hb-field">
+          <label for="apikey">API Key</label>
+          <input id="apikey" type="password" v-model="form.llm_api_key"
+                 :placeholder="keyConfigured ? '已配置，留空表示保持不变' : 'sk-…'" autocomplete="off" />
+        </div>
+        <div class="hb-field">
+          <label for="base">Base URL</label>
+          <input id="base" v-model="form.llm_base_url" placeholder="https://…/v1" />
+        </div>
+        <div class="hb-field">
+          <label for="model">模型名</label>
+          <input id="model" v-model="form.llm_model" placeholder="qwen-plus" />
+        </div>
+        <div class="hb-field">
+          <label for="timeout">超时（毫秒）</label>
+          <input id="timeout" type="number" v-model.number="form.llm_timeout_ms" min="5000" step="1000" />
+        </div>
+        <div class="hb-field">
+          <label for="temp">温度（0 最稳定）</label>
+          <input id="temp" type="number" v-model.number="form.temperature" min="0" max="1" step="0.1" />
+        </div>
+      </div>
+      <p class="hb-hint" style="margin: 12px 0 0">{{ PRESETS[form.llm_provider]?.hint }}</p>
+    </section>
+
+    <section class="hb-card">
+      <h2>Home Assistant</h2>
+      <div class="hb-grid">
+        <div class="hb-field">
+          <label for="habase">HA 地址</label>
+          <input id="habase" v-model="form.ha_base_url" placeholder="http://homeassistant.local:8123" />
+        </div>
+        <div class="hb-field">
+          <label for="hatoken">长期访问令牌</label>
+          <input id="hatoken" type="password" v-model="form.ha_token"
+                 :placeholder="tokenConfigured ? '已配置，留空表示保持不变' : 'eyJhbGci…'" autocomplete="off" />
+        </div>
+      </div>
+      <p class="hb-hint" style="margin: 12px 0 0">
+        在 HA「用户 → 安全 → 长期访问令牌」创建。插件用它读取实体列表并直接调用服务。
+      </p>
+    </section>
+
+    <section class="hb-card">
+      <h2>语音反馈</h2>
+      <p class="hb-hint">控制意图命中时打断小爱默认回答，HA 执行完成后由音箱播报结果。</p>
+      <div class="hb-grid">
+        <div class="hb-field">
+          <label class="hb-switch">
+            <input type="checkbox" v-model="form.interrupt_xiaoai" />
+            <span>打断小爱默认回答（避免两段回复叠加）</span>
+          </label>
+        </div>
+        <div class="hb-field">
+          <label class="hb-switch">
+            <input type="checkbox" v-model="form.voice_feedback" />
+            <span>执行成功后语音播报反馈</span>
+          </label>
+        </div>
+        <div class="hb-field">
+          <label for="slbase">Songloft 地址</label>
+          <input id="slbase" v-model="form.songloft_base_url" placeholder="http://songloft.local:58091" />
+        </div>
+        <div class="hb-field">
+          <label for="sltoken">Songloft 永久访问令牌</label>
+          <input id="sltoken" type="password" v-model="form.songloft_token"
+                 :placeholder="songloftTokenConfigured ? '已配置，留空表示保持不变' : 'sl_pat_…'" autocomplete="off" />
+        </div>
+      </div>
+      <p class="hb-hint" style="margin: 12px 0 0">
+        用于调用智能音箱插件的「打断回答」和「TTS 播报」接口；在 Songloft「设置 → 永久访问 Token」创建。
+      </p>
+    </section>
+
+    <div class="hb-actions">
+      <button class="hb-btn primary" :disabled="saving" @click="saveConfig">
+        {{ saving ? '保存中…' : '保存配置' }}
+      </button>
+      <button class="hb-btn" :disabled="refreshing" @click="refreshEntities">
+        {{ refreshing ? '刷新中…' : '刷新实体列表' }}
+      </button>
+    </div>
+
+    <section class="hb-card">
+      <h2>解析测试</h2>
+      <p class="hb-hint">不执行设备控制，只查看大模型与关键词规则分别会怎么解析。</p>
+      <div class="hb-grid">
+        <div class="hb-field" style="grid-column: 1 / -1">
+          <label for="testtext">测试语句</label>
+          <input id="testtext" v-model="testText" placeholder="例如：打开书房空调、打开燃气热水器、把客厅窗帘开到一半" />
+        </div>
+      </div>
+      <div class="hb-actions" style="margin: 12px 0">
+        <button class="hb-btn" :disabled="testing" @click="runTest">
+          {{ testing ? '解析中…' : '测试解析' }}
+        </button>
+      </div>
+      <div v-if="testResult" class="hb-result">{{ JSON.stringify(testResult, null, 2) }}</div>
+    </section>
+
+    <section v-if="showEntities && entities.length" class="hb-card">
+      <h2>可控实体（{{ entities.length }}）</h2>
+      <div class="hb-list">
+        <span v-for="e in entities.slice(0, 120)" :key="e.entity_id" class="hb-chip">
+          {{ e.friendly_name }} <code>{{ e.entity_id }}</code>
+        </span>
+      </div>
+      <p v-if="entities.length > 120" class="hb-hint" style="margin: 10px 0 0">仅显示前 120 个。</p>
+    </section>
+
+    <details class="hb-card">
+      <summary>高级设置（一般不用改）</summary>
+      <div class="hb-grid">
+        <div class="hb-field">
+          <label for="ttl">实体缓存时长（毫秒）</label>
+          <input id="ttl" type="number" v-model.number="form.entity_ttl_ms" min="1000" step="1000" />
+        </div>
+        <div class="hb-field">
+          <label for="dedup">语音去重窗口（毫秒）</label>
+          <input id="dedup" type="number" v-model.number="form.dedup_window_ms" min="0" step="500" />
+        </div>
+        <div class="hb-field">
+          <label class="hb-switch">
+            <input type="checkbox" v-model="form.wake_required" />
+            <span>必须带唤醒词才处理</span>
+          </label>
+        </div>
+        <div class="hb-field">
+          <label for="haurl">旧版 Webhook（规则回退用）</label>
+          <input id="haurl" v-model="form.ha_url" />
+        </div>
+        <div class="hb-field">
+          <label for="legtok">旧版 Webhook Token</label>
+          <input id="legtok" type="password" v-model="form.legacy_token" autocomplete="off" />
+        </div>
+      </div>
+      <p class="hb-hint" style="margin: 12px 0 0">修改后同样需要点击「保存配置」。</p>
+    </details>
+
+  </div>
+</template>
