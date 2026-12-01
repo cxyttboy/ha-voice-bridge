@@ -1,2 +1,68 @@
-# ha-voice-bridge
-HA语音桥接：LLM 驱动的 Home Assistant 语音控制插件（Songloft JS 插件，支持 GitHub 社区发现）
+# HA语音桥接（ha-voice-bridge）
+
+一个独立的 Songloft JS 插件：把智能音箱插件（miot）推送的语音对话，交给大模型解析成 Home Assistant 设备控制指令，并直接调用 HA REST API 执行。识别到控制意图后会打断小爱默认回答，执行完成后用音箱播报中文反馈。
+
+插件不修改、不依赖原版 Starlight，也不包含音乐/MIoT 播放能力，可与原版插件并存。
+
+## 功能
+
+- 接收智能音箱插件的「对话 Webhook」，提取用户语音文本。
+- 实时拉取 HA 实体列表（带缓存），交给 OpenAI 兼容大模型选择 `entity_id` 与服务。
+- 直接调用 HA REST API，不经过米家；支持灯、窗帘、空调、热水器、风扇、开关、媒体播放器、场景、脚本等域。
+- 大模型不可用时回退到内置关键词规则引擎，按实体名匹配后直连 HA。
+- 控制意图命中后立即调用 `/mina/interrupt` 打断小爱默认回答；执行后调用 `/mina/tts` 播报反馈。
+- 自带 WebView 配置页，可填写 LLM、HA、Songloft 参数并查看运行状态。
+
+## 仓库用途
+
+本仓库用于参与 Songloft 的 **GitHub 社区插件发现**：
+
+- 仓库已添加 `songloft-plugin` topic。
+- 默认分支根目录提供符合规范的 `plugin.json`。
+- 稳定 Release 提供 `ha-voice-bridge.jsplugin.zip` 安装资产。
+
+在支持发现的 Flutter / Lynx 客户端中，可通过 **插件商店 → 选源菜单 → GitHub 发现** 找到本插件。社区插件会标注「未经 Songloft 审核」，安装前请自行确认。
+
+## 快速开始
+
+1. 在 Songloft 中安装「智能音箱 / miot」插件，并开启对话监听与 Webhook。
+2. 本插件的唯一入口 `entryPath` 为 `ha-voice-bridge`，无需修改。
+3. 安装本插件后打开插件页面，在配置页填写：
+   - LLM 服务商（豆包 / 千问 / 自定义）、API Key、模型；
+   - HA 地址与长期访问令牌；
+   - Songloft 地址与永久访问令牌（用于打断与播报）；
+   - 按需开启「打断小爱默认回答」「执行后语音播报」。
+4. 在智能音箱插件的 Webhook 列表中添加本插件接收地址：
+   `http://<SONGLOFT_HOST>:58091/api/v1/jsplugin/ha-voice-bridge/incoming?access_token=<SONGLOFT_TOKEN>`
+   （如果宿主网关不要求认证，也可省略查询参数。）
+
+完整步骤见 [docs/INSTALL.md](docs/INSTALL.md)。
+
+## 端点
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/incoming` | 接收智能音箱 Webhook |
+| GET | `/status` | 运行状态与脱敏配置 |
+| POST | `/test` | 测试一句话的 LLM / 规则解析结果 |
+| POST | `/entities` | 刷新 HA 可控实体列表 |
+| GET/POST | `/config` | 读取 / 更新配置（密钥脱敏回显） |
+
+## 构建
+
+```bash
+npm install
+npm run build
+```
+
+构建产物位于 `dist/ha-voice-bridge.jsplugin.zip`。前端源码在 `frontend/`，使用 Vite 构建后由 Songloft 插件工具链打包。
+
+## 隐私与安全
+
+- 仓库与文档中**不包含**任何真实令牌、局域网地址、账号、设备 ID 或个人姓名；示例均使用占位符。
+- 所有密钥只保存在 Songloft 插件存储中，配置页只显示掩码。
+- 本插件需要 HA 长期访问令牌与 Songloft 永久令牌；请仅在你信任的服务器上使用，并自行保管令牌。
+
+## License
+
+MIT
