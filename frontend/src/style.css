@@ -55,6 +55,8 @@ body {
   margin: 0 0 14px; font-size: 15px; font-weight: 700;
   padding-left: 10px; border-left: 3px solid var(--hb-brand);
 }
+.hb-head-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.hb-btn-sm { padding: 4px 12px; font-size: 12px; }
 .hb-hint { color: var(--hb-muted); font-size: 12px; margin: -6px 0 14px; }
 
 .hb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px 18px; }
