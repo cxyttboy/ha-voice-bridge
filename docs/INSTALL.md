@@ -92,6 +92,7 @@ curl -X POST 'http://<SONGLOFT_HOST>:58091/api/v1/jsplugin/miot/config' \
 
 - `llm`：大模型给出的 `entity_id`、`domain`、`service`、`service_data`、置信度。
 - `rule`：关键词规则兜底的解析结果。
+- `mijia.skipped`：若为 `true`，表示设备属于米家集成，插件会跳过并交给小爱控制。
 
 也可直接请求：
 
@@ -104,7 +105,20 @@ curl -X POST 'http://<SONGLOFT_HOST>:58091/api/v1/jsplugin/ha-voice-bridge/test'
 
 最后用真实语音说一句控制指令，确认 HA 设备动作与音箱播报反馈。
 
-## 7. 常见问题
+## 7. 米家实体排除
+
+HA 中由米家生态集成接入的设备（小爱音箱本身即可控制），插件默认跳过，避免「米家控制一次 + 插件再控制一次」的双份动作。识别规则：
+
+- **Xiaomi Home**：`<型号>_cn_<数字设备ID>_...`，如 `xiaomi_cn_xxx`、`shhf_cn_110...`
+- **Xiaomi Miot Auto**：`<型号>__<属性>` 双下划线，或 `xiaomi_` / `miio_` 前缀
+- **官方 miio / xiaomi / lumi / yeelink / roborock / dreame 等**前缀
+- 设备名含「米家 / 小米 / Xiaomi / Aqara」等品牌词
+
+在配置页的「米家实体排除」区可关闭该行为，或用「补充排除关键词」追加自定义规则（逗号分隔，匹配 entity_id 与设备名）。点击「刷新实体列表」后，结果会分别给出可控实体数与被排除数，也可展开「查看米家实体」核对。
+
+配置页的「最近解析记录」保留最近 10 次语音的解析与执行结果，重启后仍保留。
+
+## 8. 常见问题
 
 **Q：小爱仍然先说几个字？**
 A：见第 5 节。Webhook 是事后通知，无法在小爱开口前拦截；已改为最小轮询间隔和立即打断。
@@ -118,7 +132,7 @@ A：插件已内置 `water_heater` 域规则，支持 `turn_on` / `turn_off` / `
 **Q：为什么有的设备没被控制？**
 A：大模型只能从 HA 实体列表中选择。请在 HA 中给设备设置清晰的 `friendly_name`，或在配置页刷新实体列表。
 
-## 8. 安全提醒
+## 9. 安全提醒
 
 - 不要将真实令牌、局域网 IP、账号 ID、音箱设备 ID 写入 Issue、README 或截图。
 - 本插件会将 HA 与 Songloft 令牌保存在插件存储中；请仅在你控制的服务器上使用。
