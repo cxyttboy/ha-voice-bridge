@@ -80,6 +80,7 @@ const loading = ref(true);
 const saving = ref(false);
 const testing = ref(false);
 const refreshing = ref(false);
+const refreshingHistory = ref(false);
 const toast = ref<{ kind: 'ok' | 'err'; text: string } | null>(null);
 const testText = ref('打开书房空调');
 const testResult = ref<any>(null);
@@ -234,6 +235,19 @@ async function refreshEntities() {
     notify('err', `刷新实体失败：${messageOf(e)}`);
   } finally {
     refreshing.value = false;
+  }
+}
+
+// 只刷新状态里的解析记录/统计，不回写表单（避免覆盖用户正在编辑的配置）
+async function refreshHistory() {
+  refreshingHistory.value = true;
+  try {
+    const s = await apiGet('/status');
+    status.value = { ...(status.value || {}), ...s, config: status.value?.config || s.config };
+  } catch (e) {
+    notify('err', `刷新解析记录失败：${messageOf(e)}`);
+  } finally {
+    refreshingHistory.value = false;
   }
 }
 
@@ -443,7 +457,12 @@ onMounted(loadStatus);
     </section>
 
     <section class="hb-card">
-      <h2>最近解析记录（{{ (status?.history || []).length }}/10）</h2>
+      <h2 class="hb-head-row">
+        <span>最近解析记录（{{ (status?.history || []).length }}/10）</span>
+        <button class="hb-btn hb-btn-sm" :disabled="refreshingHistory" @click="refreshHistory">
+          {{ refreshingHistory ? '刷新中…' : '刷新' }}
+        </button>
+      </h2>
       <p class="hb-hint">保留最近 10 次语音的解析与执行结果，重启后仍保留。</p>
       <div v-if="!(status?.history || []).length" class="hb-hint">暂无记录。</div>
       <div v-else class="hb-table-wrap">
