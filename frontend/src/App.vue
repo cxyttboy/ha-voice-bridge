@@ -47,6 +47,8 @@ interface FormState {
   songloft_token: string;
   interrupt_xiaoai: boolean;
   voice_feedback: boolean;
+  exclude_mijia: boolean;
+  mijia_keywords: string;
 }
 
 const form = reactive<FormState>({
@@ -69,6 +71,8 @@ const form = reactive<FormState>({
   songloft_token: '',
   interrupt_xiaoai: true,
   voice_feedback: true,
+  exclude_mijia: true,
+  mijia_keywords: '',
 });
 
 const status = ref<any>(null);
@@ -81,6 +85,8 @@ const testText = ref('打开书房空调');
 const testResult = ref<any>(null);
 const entities = ref<any[]>([]);
 const showEntities = ref(false);
+const excludedEntities = ref<any[]>([]);
+const showExcluded = ref(false);
 
 const stats = computed(() => {
   const s = status.value?.stat || {};
@@ -157,6 +163,8 @@ async function loadStatus() {
     form.songloft_token = songloftTokenConfigured.value ? c.songloft_token : '';
     form.interrupt_xiaoai = c.interrupt_xiaoai ?? s.voice?.interruptXiaoai ?? true;
     form.voice_feedback = c.voice_feedback ?? s.voice?.feedback ?? true;
+    form.exclude_mijia = c.exclude_mijia ?? s.mijia?.excluded ?? true;
+    form.mijia_keywords = c.mijia_keywords ?? s.mijia?.keywords ?? '';
   } catch (e) {
     notify('err', `加载状态失败：${messageOf(e)}`);
   } finally {
@@ -183,6 +191,8 @@ async function saveConfig() {
       songloft_base_url: form.songloft_base_url.trim(),
       interrupt_xiaoai: form.interrupt_xiaoai,
       voice_feedback: form.voice_feedback,
+      exclude_mijia: form.exclude_mijia,
+      mijia_keywords: form.mijia_keywords.trim(),
     };
     // 掩码值表示"保持原密钥不变"，不写回后端
     if (!isMasked(form.llm_api_key)) payload.llm_api_key = form.llm_api_key.trim();
@@ -216,8 +226,9 @@ async function refreshEntities() {
   try {
     const r = await apiPost('/entities', { force: true });
     entities.value = r.entities || [];
+    excludedEntities.value = r.excluded || [];
     showEntities.value = true;
-    notify('ok', `实体列表已刷新：${r.count} 个可控实体`);
+    notify('ok', `实体列表已刷新：可控 ${r.count} 个，已排除米家 ${r.excludedCount || 0} 个`);
     await loadStatus();
   } catch (e) {
     notify('err', `刷新实体失败：${messageOf(e)}`);
@@ -264,7 +275,8 @@ onMounted(loadStatus);
         </div>
         <p class="hb-hint" style="margin: 12px 0 0">
           当前模式：<strong>{{ form.mode === 'llm' ? '大模型决策' : '关键词规则' }}</strong>
-          · 实体缓存：{{ status?.entityCached || 0 }} 个
+          · 可控实体：{{ status?.entityCached || 0 }} 个
+          · 已排除米家：{{ status?.mijia?.excludedCount || 0 }} 个
           · 厂商：{{ PRESETS[form.llm_provider]?.name || '自定义' }}
           · 模型：{{ form.llm_model || '未设置' }}
         </p>
@@ -347,6 +359,27 @@ onMounted(loadStatus);
     </section>
 
     <section class="hb-card">
+      <h2>米家实体排除</h2>
+      <p class="hb-hint">米家设备由小爱音箱直接控制即可，插件跳过以避免米家与 HA 双份执行。</p>
+      <div class="hb-grid">
+        <div class="hb-field">
+          <label class="hb-switch">
+            <input type="checkbox" v-model="form.exclude_mijia" />
+            <span>排除 Xiaomi Home / 米家集成实体（推荐开启）</span>
+          </label>
+        </div>
+        <div class="hb-field">
+          <label for="mijkw">补充排除关键词（逗号分隔）</label>
+          <input id="mijkw" v-model="form.mijia_keywords" placeholder="例如： Phillips, 海尔智家, haier" />
+        </div>
+      </div>
+      <p class="hb-hint" style="margin: 12px 0 0">
+        内置识别：Xiaomi Home（<code>_cn_数字ID</code>）、Xiaomi Miot Auto（<code>型号__属性</code>）、
+        官方 miio / xiaomi / lumi / yeelink 等前缀，以及「米家 / 小米 / Xiaomi」等设备名。
+      </p>
+    </section>
+
+    <section class="hb-card">
       <h2>语音反馈</h2>
       <p class="hb-hint">控制意图命中时打断小爱默认回答，HA 执行完成后由音箱播报结果。</p>
       <div class="hb-grid">
@@ -384,6 +417,9 @@ onMounted(loadStatus);
       <button class="hb-btn" :disabled="refreshing" @click="refreshEntities">
         {{ refreshing ? '刷新中…' : '刷新实体列表' }}
       </button>
+      <button class="hb-btn" @click="showExcluded = !showExcluded">
+        {{ showExcluded ? '隐藏米家实体' : '查看米家实体' }}
+      </button>
     </div>
 
     <section class="hb-card">
@@ -400,7 +436,47 @@ onMounted(loadStatus);
           {{ testing ? '解析中…' : '测试解析' }}
         </button>
       </div>
+      <div v-if="testResult?.mijia?.skipped" class="hb-toast err" style="position: static; margin: 12px 0">
+        该设备属于米家集成（{{ testResult.mijia.entity_id }}），插件会跳过，交给小爱控制。
+      </div>
       <div v-if="testResult" class="hb-result">{{ JSON.stringify(testResult, null, 2) }}</div>
+    </section>
+
+    <section class="hb-card">
+      <h2>最近解析记录（{{ (status?.history || []).length }}/10）</h2>
+      <p class="hb-hint">保留最近 10 次语音的解析与执行结果，重启后仍保留。</p>
+      <div v-if="!(status?.history || []).length" class="hb-hint">暂无记录。</div>
+      <div v-else class="hb-table-wrap">
+        <table class="hb-table">
+          <thead>
+            <tr><th>时间</th><th>语音</th><th>引擎</th><th>结果</th><th>实体 / 服务</th><th>说明</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(h, i) in status.history" :key="h.ts + '-' + i">
+              <td class="hb-nowrap">{{ h.time }}</td>
+              <td>{{ h.text }}</td>
+              <td>{{ h.engine || '—' }}</td>
+              <td>
+                <span class="hb-tag" :class="h.action === 'forwarded' ? 'ok' : (h.action === 'ha-error' ? 'err' : 'warn')">
+                  {{ h.action === 'forwarded' ? '已执行' : h.action === 'ha-error' ? '失败' : h.action === 'duplicate' ? '去重跳过' : '跳过' }}
+                </span>
+              </td>
+              <td><code>{{ h.entity_id || '—' }}</code><span v-if="h.service"> · {{ h.service }}</span></td>
+              <td>{{ h.reason || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section v-if="showExcluded && excludedEntities.length" class="hb-card">
+      <h2>已排除的米家实体（{{ excludedEntities.length }}）</h2>
+      <div class="hb-list">
+        <span v-for="e in excludedEntities.slice(0, 120)" :key="e.entity_id" class="hb-chip">
+          {{ e.friendly_name }} <code>{{ e.entity_id }}</code>
+        </span>
+      </div>
+      <p v-if="excludedEntities.length > 120" class="hb-hint" style="margin: 10px 0 0">仅显示前 120 个。</p>
     </section>
 
     <section v-if="showEntities && entities.length" class="hb-card">
