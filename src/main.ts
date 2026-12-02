@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.5.0 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.5.1 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -16,6 +16,8 @@
 //         执行 HA 成功后调用 /mina/tts 播报自定义反馈（失败也播报简短提示）。
 // v1.5.0 排除米家集成实体（Xiaomi Home 等 _cn_ / xiaomi_ 前缀），避免米家与小爱双份控制；
 //         新增最近 10 次控制解析记录（内存 + storage 持久化）。
+// v1.5.1 修复米家漏判：改为按设备名主干匹配，不再要求语音推断的 domain 与实体 domain 一致
+//         （如"主卧灯"实际是 switch/button 域，而非 light），避免漏排除后走 legacy webhook 双份控制。
 //
 // payload（智能音箱插件推送）：
 //   { messages: [ { message: { timestamp_ms, response: { answer: [ { question, content } ] } } } ] }
@@ -665,18 +667,39 @@ function publicConfig(cfg: BridgeConfig) {
   };
 }
 
+// v1.5.1：设备名主干匹配，不受 domain 限制。
+// 米家实体常叫「主卧灯  开关 开关状态切换」（switch/button 域），口语判成 light 域，
+// 旧版按 domain 过滤会漏判。这里取友好名首段作主干（如"主卧灯"），与整句双向包含。
+function friendlyCore(f: string): string {
+  const parts = String(f || '').split(/\s{2,}|\s+/).filter(Boolean);
+  return parts[0] || String(f || '');
+}
+function nameHit(q: string, list: HaEntity[]): HaEntity | null {
+  const raw = normalizeName(q);
+  if (!raw) return null;
+  let best: { e: HaEntity; score: number } | null = null;
+  for (const e of list) {
+    const core = normalizeName(friendlyCore(e.friendly_name));
+    if (core.length < 2) continue;
+    let score = 0;
+    if (raw.includes(core)) score = core.length;
+    else if (core.includes(raw) && raw.length >= 2) score = raw.length;
+    if (score > (best?.score || 0)) best = { e, score };
+  }
+  return best?.e || null;
+}
+
 // v1.5.0：语音是否指向米家设备 → 交给小爱自己控制，插件完全不介入
 async function mijiaHit(q: string, cfg: BridgeConfig, controllable: HaEntity[]): Promise<HaEntity | null> {
   if (cfg.exclude_mijia === false) return null;
   const excluded = await excludedEntities(cfg);
   if (!excluded.length) return null;
-  // 1) 可控列表已命中实体：以可控为准（避免名称相似时误排）
-  const inControl = parseRule(q, controllable).command?.entity_id;
-  if (inControl) return null;
-  // 2) 在米家排除列表里按名称命中
-  const hit = parseRule(q, excluded).command?.entity_id;
-  if (hit) return excluded.find(e => e.entity_id === hit) || null;
-  // 2b) 整句双向包含匹配（覆盖"打开客厅风扇氛围灯"这类带插入词的说法）
+  // 1) 可控列表按名称命中：以可控为准（避免名称相似时误排非米家设备）
+  if (nameHit(q, controllable)) return null;
+  // 2) 米家排除列表按设备名主干命中（不再要求 domain 一致）
+  const hit = nameHit(q, excluded);
+  if (hit) return hit;
+  // 3) 整句双向包含兜底（覆盖友好名主干不在首段的情况）
   const raw = normalizeName(q);
   if (raw.length >= 3) {
     const scored = excluded
@@ -689,7 +712,7 @@ async function mijiaHit(q: string, cfg: BridgeConfig, controllable: HaEntity[]):
       .sort((a, b) => b.s - a.s);
     if (scored[0]) return scored[0].e;
   }
-  // 3) 文本里直接出现米家品牌词
+  // 4) 文本里直接出现米家品牌词
   if (MIJIA_NAME_WORDS.some(w => q.toLowerCase().includes(w))) {
     return excluded[0] || null;
   }
@@ -764,7 +787,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.5.0',
+      version: '1.5.1',
       enabled: cfg.enabled,
       mode: cfg.mode,
       config: publicConfig(cfg),
@@ -900,7 +923,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
-  songloft.log.info('[HAVB] HA语音桥接 v1.5.0 initialized (LLM + 米家实体排除 + 最近10次解析记录 + 小爱打断/语音反馈)');
+  songloft.log.info('[HAVB] HA语音桥接 v1.5.1 initialized (LLM + 米家实体排除[名称主干] + 最近10次解析记录 + 小爱打断/语音反馈)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
