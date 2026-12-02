@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.4.1 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.5.0 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -14,6 +14,8 @@
 // v1.3.1 修正 /test 提示：区分"LLM 未配置"与"HA 令牌未配置导致 LLM 未启用"。
 // v1.4.0 语音闭环：识别到控制意图后调用智能音箱插件 /mina/interrupt 打断小爱默认回答，
 //         执行 HA 成功后调用 /mina/tts 播报自定义反馈（失败也播报简短提示）。
+// v1.5.0 排除米家集成实体（Xiaomi Home 等 _cn_ / xiaomi_ 前缀），避免米家与小爱双份控制；
+//         新增最近 10 次控制解析记录（内存 + storage 持久化）。
 //
 // payload（智能音箱插件推送）：
 //   { messages: [ { message: { timestamp_ms, response: { answer: [ { question, content } ] } } } ] }
@@ -54,6 +56,9 @@ interface BridgeConfig {
   songloft_token: string;    // Songloft 永久访问 Token，用于 interrupt / tts
   interrupt_xiaoai: boolean; // 控制意图命中后打断小爱默认回答
   voice_feedback: boolean;   // HA 执行后用音箱播报反馈
+  // v1.5.0 米家实体排除
+  exclude_mijia: boolean;    // 排除 Xiaomi Home / 米家集成实体，避免重复控制
+  mijia_keywords: string;    // 额外排除关键词（逗号分隔，匹配 entity_id 或友好名）
 }
 const DEFAULT_CONFIG: BridgeConfig = {
   enabled: true,
@@ -75,8 +80,12 @@ const DEFAULT_CONFIG: BridgeConfig = {
   songloft_token: '',
   interrupt_xiaoai: true,
   voice_feedback: true,
+  exclude_mijia: true,
+  mijia_keywords: '',
 };
 const STORAGE_KEY = 'ha_bridge_cfg';
+const HISTORY_STORAGE_KEY = 'ha_bridge_history';
+const HISTORY_LIMIT = 10;
 
 async function loadConfig(): Promise<BridgeConfig> {
   let cfg: BridgeConfig;
@@ -106,7 +115,30 @@ const CONTROL_DOMAINS = new Set([
   'button', 'scene', 'script', 'input_boolean', 'valve',
   'water_heater', 'vacuum', 'lock', 'humidifier',
 ]);
-let entityCache: { list: HaEntity[]; ts: number } | null = null;
+
+// v1.5.0：米家集成识别（通用规则，覆盖 HA 中主流米家集成）
+//  - Xiaomi Home (xiaomi_home)：<model>_cn_<did>_...，如 xiaomi_cn_xxx / shhf_cn_xxx / novo_cn_xxx
+//  - Xiaomi Miot Auto (xiaomi_miot)：<model>__<prop> 双下划线，或 xiaomi_/miio_ 前缀
+//  - 官方 miio / xiaomi / xiaomi_ble：miio_* / xiaomi_* / lumi_* / yeelink_* 等
+// 这些设备小爱音箱本身就能控制，插件若再控制一次会造成双份动作，故统一排除。
+const MIJIA_ID_PATTERNS: RegExp[] = [
+  /_cn_(proxy_)?\d{5,}/i,        // Xiaomi Home：<model>_cn_<数字设备ID>...（避免误伤 tcl_xxx_cn_yyy 等其他集成）
+  /__/,                          // Xiaomi Miot Auto 的 model__prop 命名
+  /^(xiaomi|miio|mijia|lumi|yeelink|yeelight|roborock|dreame|viomi|chuangmi|cuco|qingping|miaomiaoce|shhf|novo|dooya|lemesh|linp|bean|qdhkl|yutai|cddz)[_-]/i,
+  /(^|[_-])(xiaomi|miio|mijia)([_-]|$)/i,
+];
+const MIJIA_NAME_WORDS = ['米家', '小米', 'xiaomi', 'mi home', 'miio', 'aqara', '绿米', 'yeelight', 'roborock', 'dreame', '追觅'];
+function isMijiaEntity(entityId: string, friendly: string, cfg: BridgeConfig): boolean {
+  const obj = String(entityId || '').split('.').slice(1).join('.').toLowerCase();
+  const name = String(friendly || '').toLowerCase();
+  if (MIJIA_ID_PATTERNS.some(re => re.test(obj))) return true;
+  if (MIJIA_NAME_WORDS.some(w => name.includes(w))) return true;
+  const extra = String(cfg.mijia_keywords || '').split(/[,，\s]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (extra.some(w => obj.includes(w) || name.includes(w))) return true;
+  return false;
+}
+
+let entityCache: { list: HaEntity[]; excluded: HaEntity[]; ts: number } | null = null;
 
 function parseBody(body: unknown): any {
   if (typeof body === 'string') return JSON.parse(body);
@@ -125,15 +157,28 @@ async function fetchEntities(cfg: BridgeConfig, force = false): Promise<HaEntity
   if (!resp.ok) throw new Error(`HA /api/states HTTP ${resp.status}`);
   const states = await resp.json() as any[];
   const list: HaEntity[] = [];
+  const excluded: HaEntity[] = [];
   for (const s of states) {
     const domain = String(s?.entity_id || '').split('.')[0];
     if (!CONTROL_DOMAINS.has(domain)) continue;
     const friendly = String(s?.attributes?.friendly_name || String(s?.entity_id || '').split('.').slice(1).join('.'));
-    list.push({ entity_id: s.entity_id, friendly_name: friendly, domain });
+    const e: HaEntity = { entity_id: s.entity_id, friendly_name: friendly, domain };
+    if (cfg.exclude_mijia !== false && isMijiaEntity(s.entity_id, friendly, cfg)) {
+      excluded.push(e);
+    } else {
+      list.push(e);
+    }
   }
-  entityCache = { list, ts: Date.now() };
-  songloft.log.info(`[HAVB] 实体列表已刷新，可控实体 ${list.length} 个`);
+  entityCache = { list, excluded, ts: Date.now() };
+  songloft.log.info(`[HAVB] 实体列表已刷新，可控 ${list.length} 个，已排除米家 ${excluded.length} 个`);
   return list;
+}
+
+// 被排除的米家实体列表（用于 /status 展示与 miji 命中提示）
+async function excludedEntities(cfg: BridgeConfig): Promise<HaEntity[]> {
+  if (entityCache && Date.now() - entityCache.ts < cfg.entity_ttl_ms) return entityCache.excluded;
+  try { await fetchEntities(cfg); } catch { /* 保留旧缓存 */ }
+  return entityCache?.excluded || [];
 }
 
 // ============ LLM 意图解析 ============
@@ -542,6 +587,40 @@ function isDuplicate(key: string, windowMs: number): boolean {
 
 let stat = { received: 0, parsed: 0, forwarded: 0, skipped: 0, llm: 0, ruleFallback: 0, ruleDirect: 0, interrupted: 0, feedback: 0, failed: 0 };
 
+// ============ v1.5.0：最近解析记录（最多 10 条，storage 持久化）============
+interface HistoryEntry {
+  ts: number;
+  time: string;
+  text: string;
+  action: string;       // forwarded / skip / ha-error / duplicate
+  reason: string;
+  engine?: string;      // llm / rule-direct / rule
+  entity_id?: string;
+  service?: string;
+  interrupted?: boolean;
+  feedback?: string;
+}
+let history: HistoryEntry[] = [];
+
+async function loadHistory(): Promise<void> {
+  try {
+    const stored = await songloft.storage.get(HISTORY_STORAGE_KEY) as HistoryEntry[] | null;
+    if (Array.isArray(stored)) history = stored.slice(0, HISTORY_LIMIT);
+  } catch { /* 首次运行无记录 */ }
+}
+
+function recordHistory(entry: Omit<HistoryEntry, 'ts' | 'time'>): void {
+  const now = new Date();
+  history.unshift({
+    ts: now.getTime(),
+    time: now.toLocaleString('zh-CN', { hour12: false }),
+    ...entry,
+  });
+  if (history.length > HISTORY_LIMIT) history.length = HISTORY_LIMIT;
+  // 异步落盘，不阻塞语音主流程
+  songloft.storage.set(HISTORY_STORAGE_KEY, history).catch(() => {});
+}
+
 // ============ HTTP 端点 ============
 function json(obj: unknown, status = 200): HTTPResponse {
   return { status, headers: { 'Content-Type': 'application/json; charset=utf-8' }, body: JSON.stringify(obj) } as HTTPResponse;
@@ -586,15 +665,53 @@ function publicConfig(cfg: BridgeConfig) {
   };
 }
 
+// v1.5.0：语音是否指向米家设备 → 交给小爱自己控制，插件完全不介入
+async function mijiaHit(q: string, cfg: BridgeConfig, controllable: HaEntity[]): Promise<HaEntity | null> {
+  if (cfg.exclude_mijia === false) return null;
+  const excluded = await excludedEntities(cfg);
+  if (!excluded.length) return null;
+  // 1) 可控列表已命中实体：以可控为准（避免名称相似时误排）
+  const inControl = parseRule(q, controllable).command?.entity_id;
+  if (inControl) return null;
+  // 2) 在米家排除列表里按名称命中
+  const hit = parseRule(q, excluded).command?.entity_id;
+  if (hit) return excluded.find(e => e.entity_id === hit) || null;
+  // 2b) 整句双向包含匹配（覆盖"打开客厅风扇氛围灯"这类带插入词的说法）
+  const raw = normalizeName(q);
+  if (raw.length >= 3) {
+    const scored = excluded
+      .map(e => {
+        const f = normalizeName(e.friendly_name);
+        const s = f && (raw.includes(f) || f.includes(raw)) ? Math.min(f.length, raw.length) : 0;
+        return { e, s };
+      })
+      .filter(x => x.s >= 3)
+      .sort((a, b) => b.s - a.s);
+    if (scored[0]) return scored[0].e;
+  }
+  // 3) 文本里直接出现米家品牌词
+  if (MIJIA_NAME_WORDS.some(w => q.toLowerCase().includes(w))) {
+    return excluded[0] || null;
+  }
+  return null;
+}
+
 // 处理单条语音的核心流程
 async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { account_id: '', device_id: '' }): Promise<any> {
   if (cfg.wake_required && !WAKE_WORDS.some(w => q.startsWith(w))) {
     return { action: 'skip', reason: 'no-wake-word' };
   }
+  const baseEntities = await entitiesForRule(cfg);
+  // v1.5.0：米家设备整条跳过——不打断、不控制、不播报，避免与小爱/米家双份执行
+  const mj = await mijiaHit(q, cfg, baseEntities);
+  if (mj) {
+    return { action: 'skip', reason: 'mijia-excluded', engine: 'mijia', entity_id: mj.entity_id, device: mj.friendly_name };
+  }
+
   // v1.4.0：先用极快的规则判断是不是控制意图，命中就立刻打断小爱默认回答，
   // 不等 LLM（LLM 可能耗时 1-3 秒，晚打断容易出现两段回答叠在一起）。
   let interrupted = false;
-  if (parseRule(q).command) {
+  if (parseRule(q, baseEntities).command) {
     interrupted = await interruptXiaoai(target, cfg);
   }
 
@@ -616,7 +733,7 @@ async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { a
     }
     stat.ruleFallback++;
   }
-  const entities = llmEntities.length ? llmEntities : await entitiesForRule(cfg);
+  const entities = llmEntities.length ? llmEntities : baseEntities;
   const parsed = parseRule(q, entities);
   if (!parsed.command) return { action: 'skip', reason: parsed.reason, engine: 'rule' };
   // 命中实体列表后优先直连 HA，不依赖旧 webhook 自动化是否支持该 domain
@@ -647,10 +764,16 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.4.1',
+      version: '1.5.0',
       enabled: cfg.enabled,
       mode: cfg.mode,
       config: publicConfig(cfg),
+      mijia: {
+        excluded: cfg.exclude_mijia !== false,
+        keywords: cfg.mijia_keywords || '',
+        excludedCount: entityCache?.excluded.length || 0,
+      },
+      history,
       voice: {
         interruptXiaoai: cfg.interrupt_xiaoai,
         feedback: cfg.voice_feedback,
@@ -695,7 +818,11 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       const body = req.body ? parseBody(req.body) : {};
       const cfg = await loadConfig();
       const list = await fetchEntities(cfg, !!body.force);
-      return json({ ok: true, count: list.length, entities: list });
+      return json({
+        ok: true, count: list.length, entities: list,
+        excludedCount: entityCache?.excluded.length || 0,
+        excluded: cfg.exclude_mijia !== false ? (entityCache?.excluded || []) : [],
+      });
     } catch (e) { return json({ ok: false, error: String(e) }, 400); }
   }
 
@@ -726,6 +853,10 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       if (detail.rule.command?.entity_id) {
         detail.ruleDirect = ruleToCommand(detail.rule);
       }
+      const mj = await mijiaHit(text, cfg, testEntities);
+      detail.mijia = mj
+        ? { skipped: true, entity_id: mj.entity_id, device: mj.friendly_name, reason: '属于米家集成，交给小爱控制，插件跳过' }
+        : { skipped: false, excludedCount: entityCache?.excluded.length || 0 };
       return json(detail);
     } catch (e) { return json({ ok: false, error: String(e) }, 400); }
   }
@@ -742,6 +873,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       if (isDuplicate(item.key, cfg.dedup_window_ms)) {
         stat.skipped++;
         results.push({ q: item.q, action: 'duplicate' });
+        recordHistory({ text: item.q, action: 'duplicate', reason: '重复语音，已去重' });
         continue;
       }
       const r = await handleOne(item.q, cfg, item.target);
@@ -749,6 +881,16 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       else if (r.action === 'ha-error') { stat.failed++; }
       else { stat.skipped++; }
       results.push({ q: item.q, ...r });
+      recordHistory({
+        text: item.q,
+        action: r.action || 'skip',
+        reason: r.reason || (r.command?.reason ?? ''),
+        engine: r.engine,
+        entity_id: r.entity_id || r.command?.entity_id || '',
+        service: r.command ? `${r.command.domain}.${r.command.service}` : '',
+        interrupted: !!r.interrupted,
+        feedback: cfg.voice_feedback ? String(r.feedback ?? '') : '',
+      });
     }
     return json({ ok: true, results });
   }
@@ -757,7 +899,8 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 }
 
 globalThis.onInit = async function (): Promise<void> {
-  songloft.log.info('[HAVB] HA语音桥接 v1.4.1 initialized (LLM + 实体感知规则兜底 + 小爱打断/语音反馈)');
+  await loadHistory();
+  songloft.log.info('[HAVB] HA语音桥接 v1.5.0 initialized (LLM + 米家实体排除 + 最近10次解析记录 + 小爱打断/语音反馈)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
