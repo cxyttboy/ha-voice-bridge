@@ -113,3 +113,15 @@ body {
 
 details.hb-card summary { cursor: pointer; font-weight: 700; font-size: 15px; outline: none; }
 details.hb-card[open] summary { margin-bottom: 14px; padding-left: 10px; border-left: 3px solid var(--hb-brand); }
+
+.hb-table-wrap { overflow: auto; border: 1px solid var(--hb-line); border-radius: 8px; }
+.hb-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.hb-table th, .hb-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--hb-line); vertical-align: top; }
+.hb-table th { background: #f7f9fa; color: var(--hb-muted); font-weight: 600; white-space: nowrap; }
+.hb-table tbody tr:last-child td { border-bottom: none; }
+.hb-table code { color: var(--hb-brand-dark); font-size: 11px; }
+.hb-nowrap { white-space: nowrap; }
+.hb-tag { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; border: 1px solid var(--hb-line); background: #eef2f4; color: var(--hb-muted); white-space: nowrap; }
+.hb-tag.ok { background: #e6f4ee; color: var(--hb-ok); border-color: #bfe3d3; }
+.hb-tag.warn { background: #fdf1e3; color: var(--hb-warn); border-color: #f0d7b8; }
+.hb-tag.err { background: #fdecea; color: var(--hb-err); border-color: #f3c9c5; }
