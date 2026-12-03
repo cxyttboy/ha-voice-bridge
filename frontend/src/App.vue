@@ -275,8 +275,6 @@ async function queryQuota() {
   }
 }
 
-const monitorUrl = computed(() => String(status.value?.llm?.monitor?.quotaUrl || ''));
-
 function barWidth(tokens: number): string {
   const days: any[] = quotaInfo.value?.daily || [];
   const max = Math.max(1, ...days.map((d: any) => Number(d.total_tokens) || 0));
@@ -424,7 +422,6 @@ onMounted(loadStatus);
       </div>
       <p class="hb-hint" style="margin: 12px 0 0">{{ PRESETS[form.llm_provider]?.hint }}</p>
       <div class="hb-inline-actions" style="margin-top: 12px">
-        <a v-if="monitorUrl" class="hb-btn hb-btn-sm hb-link-btn" :href="monitorUrl" target="_blank" rel="noopener">监测链接</a>
         <button class="hb-btn hb-btn-sm" :disabled="loadingQuota" @click="queryQuota">
           {{ loadingQuota ? '查询中…' : '查询剩余额度' }}
         </button>
@@ -465,13 +462,11 @@ onMounted(loadStatus);
         </div>
         <p class="hb-hint" style="margin: 10px 0 0">{{ quotaInfo.hint }}</p>
         <p class="hb-hint" style="margin: 4px 0 0">
-          {{ quotaInfo.apiNote }}
-          <span v-if="quotaInfo.freeQuotaTokens > 0"> 估算 = 填写的免费总额度 − 当前模型已用，仅供参考。</span>
-          <span v-else> 可在下方「高级设置」填写免费总额度以启用估算；7 天用量按实际 LLM 响应统计。</span>
+          <span v-if="quotaInfo.freeQuotaTokens > 0">估算 = 填写的免费总额度 − 当前模型已用，仅供参考。</span>
+          <span v-else>可在下方「高级设置」填写免费总额度以启用估算；7 天用量按实际 LLM 响应统计。</span>
         </p>
         <div v-if="quotaInfo.quotaUrl" class="hb-inline-actions">
           <a class="hb-btn hb-btn-sm hb-link-btn" :href="quotaInfo.quotaUrl" target="_blank" rel="noopener">打开额度详情页</a>
-          <a class="hb-btn hb-btn-sm hb-link-btn" :href="quotaInfo.consoleUrl" target="_blank" rel="noopener">厂商控制台</a>
         </div>
       </div>
     </section>
