@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.6.0 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.6.1 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -18,8 +18,9 @@
 //         新增最近 10 次控制解析记录（内存 + storage 持久化）。
 // v1.5.1 修复米家漏判：改为按设备名主干匹配，不再要求语音推断的 domain 与实体 domain 一致
 //         （如"主卧灯"实际是 switch/button 域，而非 light），避免漏排除后走 legacy webhook 双份控制。
-// v1.6.0 配置页大模型区域新增：拉取在线模型列表、厂商额度监测链接、剩余免费额度估算
-//         （厂商无公开额度 API，按插件累计 token 消耗 + 用户填写的免费额度总量估算）。
+// v1.6.0 配置页大模型区域新增：拉取在线模型列表、厂商额度监测链接、剩余免费额度估算。
+// v1.6.1 模型区改为参考智能音箱插件布局（默认模型下拉 + 检测连接与获取模型 + 连接延迟）；
+//         厂商无公开额度 API，改为记录最近 7 天实际 token 消耗（按日持久化）。
 //
 // payload（智能音箱插件推送）：
 //   { messages: [ { message: { timestamp_ms, response: { answer: [ { question, content } ] } } } ] }
@@ -623,9 +624,16 @@ interface LlmUsage {
   completion_tokens: number;
   calls: number;
   byModel: Record<string, { total_tokens: number; calls: number }>;
+  daily: Record<string, { total_tokens: number; prompt_tokens: number; completion_tokens: number; calls: number }>;
   updated_at: number;
 }
-let llmUsage: LlmUsage = { total_tokens: 0, prompt_tokens: 0, completion_tokens: 0, calls: 0, byModel: {}, updated_at: 0 };
+let llmUsage: LlmUsage = { total_tokens: 0, prompt_tokens: 0, completion_tokens: 0, calls: 0, byModel: {}, daily: {}, updated_at: 0 };
+
+// 统一按北京时间记日，不受宿主时区影响
+function dayKey(d: Date = new Date()): string {
+  const bj = new Date(d.getTime() + 8 * 3600 * 1000);
+  return `${bj.getUTCFullYear()}-${String(bj.getUTCMonth() + 1).padStart(2, '0')}-${String(bj.getUTCDate()).padStart(2, '0')}`;
+}
 
 async function loadLlmUsage(): Promise<void> {
   try {
@@ -637,6 +645,7 @@ async function loadLlmUsage(): Promise<void> {
         completion_tokens: Number(stored.completion_tokens) || 0,
         calls: Number(stored.calls) || 0,
         byModel: stored.byModel && typeof stored.byModel === 'object' ? stored.byModel : {},
+        daily: stored.daily && typeof stored.daily === 'object' ? stored.daily : {},
         updated_at: Number(stored.updated_at) || 0,
       };
     }
@@ -655,6 +664,16 @@ function recordLlmUsage(model: string, usage: any): void {
   item.total_tokens += total;
   item.calls += 1;
   llmUsage.byModel[key] = item;
+  // v1.6.1：按北京时间记日，只保留最近 7 天
+  const day = dayKey();
+  const d = llmUsage.daily[day] || { total_tokens: 0, prompt_tokens: 0, completion_tokens: 0, calls: 0 };
+  d.total_tokens += total;
+  d.prompt_tokens += Number(usage?.prompt_tokens) || 0;
+  d.completion_tokens += Number(usage?.completion_tokens) || 0;
+  d.calls += 1;
+  llmUsage.daily[day] = d;
+  const days = Object.keys(llmUsage.daily).sort();
+  while (days.length > 7) delete llmUsage.daily[days.shift() as string];
   llmUsage.updated_at = Date.now();
   songloft.storage.set(LLM_USAGE_KEY, llmUsage).catch(() => {});
 }
@@ -869,7 +888,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.6.0',
+      version: '1.6.1',
       enabled: cfg.enabled,
       mode: cfg.mode,
       config: publicConfig(cfg),
@@ -970,6 +989,18 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
           completionTokens: llmUsage.completion_tokens, calls: llmUsage.calls,
           updatedAt: llmUsage.updated_at ? new Date(llmUsage.updated_at).toLocaleString('zh-CN', { hour12: false }) : '',
         },
+        // v1.6.1：最近 7 天按日 token 消耗（北京时间，含无消耗的日期）
+        daily: (() => {
+          const now = Date.now();
+          const out: Array<{ date: string; total_tokens: number; prompt_tokens: number; completion_tokens: number; calls: number }> = [];
+          for (let i = 6; i >= 0; i--) {
+            const k = dayKey(new Date(now - i * 86400000));
+            const v = llmUsage.daily[k] || { total_tokens: 0, prompt_tokens: 0, completion_tokens: 0, calls: 0 };
+            out.push({ date: k, ...v });
+          }
+          return out;
+        })(),
+        last7DaysTokens: Object.values(llmUsage.daily).reduce((s, v) => s + (v?.total_tokens || 0), 0),
         estimate: quotaTotal > 0 ? {
           remaining: Math.max(0, quotaTotal - modelUsage.total_tokens),
           usedPercent: Math.min(100, Math.round(modelUsage.total_tokens * 100 / quotaTotal)),
@@ -1066,7 +1097,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥接 v1.6.0 initialized (LLM + 米家实体排除 + 解析记录 + 小爱打断/语音反馈 + 模型列表/额度监测)');
+  songloft.log.info('[HAVB] HA语音桥接 v1.6.1 initialized (LLM + 米家实体排除 + 解析记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
