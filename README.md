@@ -10,7 +10,8 @@
 - 大模型不可用时回退到内置关键词规则引擎，按实体名匹配后直连 HA。
 - 控制意图命中后立即调用 `/mina/interrupt` 打断小爱默认回答；执行后调用 `/mina/tts` 播报反馈。
 - 自动排除米家集成实体（Xiaomi Home / Xiaomi Miot Auto / miio 等），米家设备交给小爱控制，避免双份执行；可配置补充关键词。
-- 保留最近 10 次控制解析记录，配置页可查看；自带 WebView 配置页可填写 LLM、HA、Songloft 参数并查看运行状态。
+- 保留最近 10 次控制解析记录；按北京时间记录最近 7 天 token 用量，可查询剩余免费额度估算。
+- 自带 WebView 配置页：可视化填写 LLM、HA、Songloft 参数，支持「检测连接与获取模型」并显示连接延迟。
 
 ## 仓库用途
 
@@ -46,6 +47,8 @@
 | POST | `/test` | 测试一句话的 LLM / 规则解析结果 |
 | POST | `/entities` | 刷新 HA 可控实体列表 |
 | GET/POST | `/config` | 读取 / 更新配置（密钥脱敏回显） |
+| POST | `/llm/models` | 检测连接并获取在线模型列表 |
+| POST | `/llm/quota` | 最近 7 天 token 用量与剩余额度信息 |
 
 ## 构建
 
