@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.5.1 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.6.0 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -18,6 +18,8 @@
 //         新增最近 10 次控制解析记录（内存 + storage 持久化）。
 // v1.5.1 修复米家漏判：改为按设备名主干匹配，不再要求语音推断的 domain 与实体 domain 一致
 //         （如"主卧灯"实际是 switch/button 域，而非 light），避免漏排除后走 legacy webhook 双份控制。
+// v1.6.0 配置页大模型区域新增：拉取在线模型列表、厂商额度监测链接、剩余免费额度估算
+//         （厂商无公开额度 API，按插件累计 token 消耗 + 用户填写的免费额度总量估算）。
 //
 // payload（智能音箱插件推送）：
 //   { messages: [ { message: { timestamp_ms, response: { answer: [ { question, content } ] } } } ] }
@@ -34,6 +36,26 @@ const PROVIDER_PRESETS: Record<string, { name: string; base: string; model: stri
   doubao: { name: '豆包(火山方舟)',       base: 'https://ark.cn-beijing.volces.com/api/v3',         model: 'doubao-seed-2-1-pro-260915' },
 };
 
+// v1.6.0：厂商额度监测入口。两家厂商都没有公开的"剩余免费额度"查询 API，
+// 只能给出控制台直达链接；插件侧用实际 token 消耗做估算。
+const PROVIDER_MONITOR: Record<string, { consoleUrl: string; quotaUrl: string; hint: string }> = {
+  qwen: {
+    consoleUrl: 'https://bailian.console.aliyun.com/?tab=model#/model-market',
+    quotaUrl: 'https://bailian.console.aliyun.com/?tab=model#/model-market',
+    hint: '百炼控制台 → 模型广场 → 选择模型 → 查看详情，可看免费总额度、剩余额度与到期时间。',
+  },
+  doubao: {
+    consoleUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/model',
+    quotaUrl: 'https://console.volcengine.com/ark/region:ark+cn-beijing/usage',
+    hint: '火山方舟控制台 → 开通管理 / 用量统计，查看各模型免费额度及抵扣情况。',
+  },
+  custom: {
+    consoleUrl: '',
+    quotaUrl: '',
+    hint: '自定义 OpenAI 兼容服务：请到服务商控制台查看额度；插件仍会统计实际 token 消耗。',
+  },
+};
+
 interface BridgeConfig {
   enabled: boolean;
   // LLM（OpenAI 兼容）
@@ -41,6 +63,7 @@ interface BridgeConfig {
   llm_base_url: string;      // 例 https://dashscope.aliyuncs.com/compatible-mode/v1
   llm_api_key: string;
   llm_model: string;         // 例 qwen-plus / doubao-seed-2-1-pro-260915
+  llm_free_quota_tokens: number; // v1.6.0：厂商赠送的免费额度总量（tokens），0=未填写
   llm_timeout_ms: number;
   temperature: number;
   // HA REST API
@@ -68,6 +91,7 @@ const DEFAULT_CONFIG: BridgeConfig = {
   llm_base_url: '',
   llm_api_key: '',
   llm_model: '',
+  llm_free_quota_tokens: 0,
   llm_timeout_ms: 20000,
   temperature: 0,
   ha_base_url: 'http://homeassistant.local:8123',
@@ -266,6 +290,8 @@ async function parseWithLLM(text: string, cfg: BridgeConfig, entities: HaEntity[
     }
   }
   const data = await resp.json() as any;
+  // v1.6.0：累计本次实际消耗，供"剩余免费额度"估算使用
+  if (data?.usage) recordLlmUsage(cfg.llm_model, data.usage);
   let content = String(data?.choices?.[0]?.message?.content || '').trim();
   content = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
   if (!content) return null;
@@ -589,6 +615,50 @@ function isDuplicate(key: string, windowMs: number): boolean {
 
 let stat = { received: 0, parsed: 0, forwarded: 0, skipped: 0, llm: 0, ruleFallback: 0, ruleDirect: 0, interrupted: 0, feedback: 0, failed: 0 };
 
+// ============ v1.6.0：LLM token 用量累计（按模型）============
+const LLM_USAGE_KEY = 'ha_bridge_llm_usage';
+interface LlmUsage {
+  total_tokens: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  calls: number;
+  byModel: Record<string, { total_tokens: number; calls: number }>;
+  updated_at: number;
+}
+let llmUsage: LlmUsage = { total_tokens: 0, prompt_tokens: 0, completion_tokens: 0, calls: 0, byModel: {}, updated_at: 0 };
+
+async function loadLlmUsage(): Promise<void> {
+  try {
+    const stored = await songloft.storage.get(LLM_USAGE_KEY) as Partial<LlmUsage> | null;
+    if (stored && typeof stored === 'object') {
+      llmUsage = {
+        total_tokens: Number(stored.total_tokens) || 0,
+        prompt_tokens: Number(stored.prompt_tokens) || 0,
+        completion_tokens: Number(stored.completion_tokens) || 0,
+        calls: Number(stored.calls) || 0,
+        byModel: stored.byModel && typeof stored.byModel === 'object' ? stored.byModel : {},
+        updated_at: Number(stored.updated_at) || 0,
+      };
+    }
+  } catch { /* 首次运行无记录 */ }
+}
+
+function recordLlmUsage(model: string, usage: any): void {
+  const total = Number(usage?.total_tokens) || 0;
+  if (!total) return;
+  llmUsage.total_tokens += total;
+  llmUsage.prompt_tokens += Number(usage?.prompt_tokens) || 0;
+  llmUsage.completion_tokens += Number(usage?.completion_tokens) || 0;
+  llmUsage.calls += 1;
+  const key = String(model || 'unknown');
+  const item = llmUsage.byModel[key] || { total_tokens: 0, calls: 0 };
+  item.total_tokens += total;
+  item.calls += 1;
+  llmUsage.byModel[key] = item;
+  llmUsage.updated_at = Date.now();
+  songloft.storage.set(LLM_USAGE_KEY, llmUsage).catch(() => {});
+}
+
 // ============ v1.5.0：最近解析记录（最多 10 条，storage 持久化）============
 interface HistoryEntry {
   ts: number;
@@ -655,6 +725,18 @@ function extractQuestions(body: any): Array<{ q: string; key: string; target: Vo
   return out;
 }
 function mask(s: string): string { return s ? `${s.slice(0, 6)}…${s.slice(-4)}` : '(未配置)'; }
+
+// v1.6.0：前端可能传未保存的表单值；掩码 key 表示保持存储中的真实密钥
+function resolveLlmParams(body: any, cfg: BridgeConfig): { provider: string; base: string; key: string; model: string } {
+  const provider = String(body?.llm_provider ?? cfg.llm_provider ?? 'custom');
+  const preset = PROVIDER_PRESETS[provider];
+  let base = String(body?.llm_base_url ?? cfg.llm_base_url ?? '').trim().replace(/\/$/, '');
+  let key = String(body?.llm_api_key ?? cfg.llm_api_key ?? '').trim();
+  if (!key || key === mask(cfg.llm_api_key) || key === '(未配置)') key = cfg.llm_api_key;
+  if (provider !== 'custom' && !base) base = preset?.base || '';
+  const model = String(body?.llm_model ?? cfg.llm_model ?? '').trim();
+  return { provider, base, key, model };
+}
 
 // 给前端配置页回显用的脱敏副本：所有密钥只显示掩码，避免泄露
 function publicConfig(cfg: BridgeConfig) {
@@ -787,7 +869,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.5.1',
+      version: '1.6.0',
       enabled: cfg.enabled,
       mode: cfg.mode,
       config: publicConfig(cfg),
@@ -810,11 +892,14 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
         model: cfg.llm_model,
         key: mask(cfg.llm_api_key),
         configured: !!(cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model),
+        freeQuotaTokens: Number(cfg.llm_free_quota_tokens) || 0,
+        monitor: PROVIDER_MONITOR[cfg.llm_provider] || PROVIDER_MONITOR.custom,
+        usage: llmUsage,
       },
       ha: { base: cfg.ha_base_url, token: mask(cfg.ha_token), configured: !!cfg.ha_token },
       entityCached: entityCache ? entityCache.list.length : 0,
       stat,
-      endpoints: ['POST /incoming', 'POST /test', 'POST /entities', 'POST /config'],
+      endpoints: ['POST /incoming', 'POST /test', 'POST /entities', 'POST /config', 'POST /llm/models', 'POST /llm/quota'],
     });
   }
 
@@ -833,6 +918,63 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       await songloft.storage.set(STORAGE_KEY, merged);
       entityCache = null; // 配置变更后强制刷新实体
       return json({ ok: true, config: publicConfig(await loadConfig()) });
+    } catch (e) { return json({ ok: false, error: String(e) }, 400); }
+  }
+
+  // v1.6.0：从服务商在线拉取当前账号可用的模型列表（OpenAI 兼容 GET /models）
+  if (method === 'POST' && p === '/llm/models') {
+    try {
+      const body = req.body ? parseBody(req.body) : {};
+      const cfg = await loadConfig();
+      const { provider, base, key } = resolveLlmParams(body, cfg);
+      if (!base) return json({ ok: false, error: '请先填写 Base URL' }, 400);
+      if (!key) return json({ ok: false, error: '请先填写 API Key' }, 400);
+      const resp = await fetch(`${base}/models`, {
+        headers: { Authorization: `Bearer ${key}`, 'X-Fetch-Timeout-Ms': String(cfg.llm_timeout_ms || 20000) },
+      });
+      const txt = (await resp.text().catch(() => '')).slice(0, 200000);
+      if (!resp.ok) return json({ ok: false, error: `服务商返回 HTTP ${resp.status}：${txt.slice(0, 200)}` }, 400);
+      let data: any = null;
+      try { data = JSON.parse(txt); } catch { return json({ ok: false, error: '模型列表响应不是合法 JSON' }, 400); }
+      const raw = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
+      const models = raw
+        .map((m: any) => {
+          const id = String(m?.id ?? m?.model ?? m?.name ?? '').trim();
+          return id ? { id, name: String(m?.name ?? m?.display_name ?? id).trim(), owned_by: String(m?.owned_by ?? '') } : null;
+        })
+        .filter(Boolean)
+        .sort((a: any, b: any) => a.id.localeCompare(b.id));
+      return json({ ok: true, provider, base, count: models.length, models });
+    } catch (e) { return json({ ok: false, error: String(e) }, 400); }
+  }
+
+  // v1.6.0：额度信息 = 厂商控制台入口 + 插件实际 token 消耗估算
+  if (method === 'POST' && p === '/llm/quota') {
+    try {
+      const body = req.body ? parseBody(req.body) : {};
+      const cfg = await loadConfig();
+      const { provider, base, model } = resolveLlmParams(body, cfg);
+      const monitor = PROVIDER_MONITOR[provider] || PROVIDER_MONITOR.custom;
+      const quotaTotal = Number(body?.llm_free_quota_tokens ?? cfg.llm_free_quota_tokens) || 0;
+      const modelKey = model || cfg.llm_model || '';
+      const modelUsage = llmUsage.byModel[modelKey] || { total_tokens: 0, calls: 0 };
+      return json({
+        ok: true, provider, model: modelKey, base,
+        consoleUrl: monitor.consoleUrl, quotaUrl: monitor.quotaUrl, hint: monitor.hint,
+        apiSupported: false,
+        apiNote: '豆包/千问均未公开"剩余免费额度"查询 API，准确额度请以厂商控制台为准。',
+        freeQuotaTokens: quotaTotal,
+        usage: {
+          modelTokens: modelUsage.total_tokens, modelCalls: modelUsage.calls,
+          totalTokens: llmUsage.total_tokens, promptTokens: llmUsage.prompt_tokens,
+          completionTokens: llmUsage.completion_tokens, calls: llmUsage.calls,
+          updatedAt: llmUsage.updated_at ? new Date(llmUsage.updated_at).toLocaleString('zh-CN', { hour12: false }) : '',
+        },
+        estimate: quotaTotal > 0 ? {
+          remaining: Math.max(0, quotaTotal - modelUsage.total_tokens),
+          usedPercent: Math.min(100, Math.round(modelUsage.total_tokens * 100 / quotaTotal)),
+        } : null,
+      });
     } catch (e) { return json({ ok: false, error: String(e) }, 400); }
   }
 
@@ -923,7 +1065,8 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
-  songloft.log.info('[HAVB] HA语音桥接 v1.5.1 initialized (LLM + 米家实体排除[名称主干] + 最近10次解析记录 + 小爱打断/语音反馈)');
+  await loadLlmUsage();
+  songloft.log.info('[HAVB] HA语音桥接 v1.6.0 initialized (LLM + 米家实体排除 + 解析记录 + 小爱打断/语音反馈 + 模型列表/额度监测)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
