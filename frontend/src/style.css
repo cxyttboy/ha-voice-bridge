@@ -58,6 +58,19 @@ body {
 .hb-head-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .hb-btn-sm { padding: 4px 12px; font-size: 12px; }
 .hb-hint { color: var(--hb-muted); font-size: 12px; margin: -6px 0 14px; }
+.hb-inline-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
+.hb-link-btn { display: inline-block; text-decoration: none; line-height: 1.4; }
+.hb-field-hint { font-size: 11px; color: var(--hb-muted); }
+
+.hb-quota {
+  margin-top: 14px; padding: 14px 16px; background: #f7f9fa;
+  border: 1px solid var(--hb-line); border-radius: 9px;
+}
+.hb-quota-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.hb-quota-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
+.hb-quota-grid > div { background: #fff; border: 1px solid var(--hb-line); border-radius: 7px; padding: 8px 10px; }
+.hb-quota-grid span { display: block; font-size: 11px; color: var(--hb-muted); }
+.hb-quota-grid b { font-size: 14px; color: var(--hb-brand-dark); }
 
 .hb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px 18px; }
 .hb-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
