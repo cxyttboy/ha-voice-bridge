@@ -34,6 +34,7 @@ interface FormState {
   llm_api_key: string;
   llm_base_url: string;
   llm_model: string;
+  llm_free_quota_tokens: number;
   llm_timeout_ms: number;
   temperature: number;
   ha_base_url: string;
@@ -58,6 +59,7 @@ const form = reactive<FormState>({
   llm_api_key: '',
   llm_base_url: PRESETS.qwen.base,
   llm_model: PRESETS.qwen.model,
+  llm_free_quota_tokens: 0,
   llm_timeout_ms: 20000,
   temperature: 0,
   ha_base_url: 'http://homeassistant.local:8123',
@@ -88,6 +90,13 @@ const entities = ref<any[]>([]);
 const showEntities = ref(false);
 const excludedEntities = ref<any[]>([]);
 const showExcluded = ref(false);
+
+// v1.6.0：大模型列表与额度监测
+const modelOptions = ref<string[]>([]);
+const loadingModels = ref(false);
+const modelHint = ref('');
+const quotaInfo = ref<any>(null);
+const loadingQuota = ref(false);
 
 const stats = computed(() => {
   const s = status.value?.stat || {};
@@ -150,6 +159,7 @@ async function loadStatus() {
     form.llm_api_key = keyConfigured.value ? c.llm_api_key : '';
     form.llm_base_url = c.llm_base_url ?? s.llm?.base ?? '';
     form.llm_model = c.llm_model ?? s.llm?.model ?? '';
+    form.llm_free_quota_tokens = Number(c.llm_free_quota_tokens ?? s.llm?.freeQuotaTokens ?? 0);
     form.llm_timeout_ms = Number(c.llm_timeout_ms ?? 20000);
     form.temperature = Number(c.temperature ?? 0);
     form.ha_base_url = c.ha_base_url ?? s.ha?.base ?? 'http://homeassistant.local:8123';
@@ -182,6 +192,7 @@ async function saveConfig() {
       llm_provider: form.llm_provider,
       llm_base_url: form.llm_base_url.trim(),
       llm_model: form.llm_model.trim(),
+      llm_free_quota_tokens: Number(form.llm_free_quota_tokens) || 0,
       llm_timeout_ms: Number(form.llm_timeout_ms) || 20000,
       temperature: Number(form.temperature) || 0,
       ha_base_url: form.ha_base_url.trim(),
@@ -221,6 +232,51 @@ async function runTest() {
     testing.value = false;
   }
 }
+
+// v1.6.0：从服务商在线拉取模型列表，不要求先保存配置
+function llmParams() {
+  return {
+    llm_provider: form.llm_provider,
+    llm_base_url: form.llm_base_url.trim(),
+    llm_api_key: isMasked(form.llm_api_key) ? '' : form.llm_api_key.trim(),
+    llm_model: form.llm_model.trim(),
+    llm_free_quota_tokens: Number(form.llm_free_quota_tokens) || 0,
+  };
+}
+
+async function fetchModels() {
+  loadingModels.value = true;
+  modelHint.value = '';
+  try {
+    const r = await apiPost('/llm/models', llmParams());
+    const ids = (r.models || []).map((m: any) => String(m.id));
+    modelOptions.value = ids.filter((v: string, i: number) => ids.indexOf(v) === i);
+    modelHint.value = r.count
+      ? `已获取 ${r.count} 个可用模型，可点击输入框右侧箭头选择。`
+      : '服务商返回空列表，请手动填写模型名。';
+    if (!modelOptions.value.includes(form.llm_model) && !form.llm_model) {
+      form.llm_model = modelOptions.value[0] || '';
+    }
+  } catch (e) {
+    modelOptions.value = [];
+    modelHint.value = `获取失败：${messageOf(e)}`;
+  } finally {
+    loadingModels.value = false;
+  }
+}
+
+async function queryQuota() {
+  loadingQuota.value = true;
+  try {
+    quotaInfo.value = await apiPost('/llm/quota', llmParams());
+  } catch (e) {
+    notify('err', `查询额度失败：${messageOf(e)}`);
+  } finally {
+    loadingQuota.value = false;
+  }
+}
+
+const monitorUrl = computed(() => String(status.value?.llm?.monitor?.quotaUrl || ''));
 
 async function refreshEntities() {
   refreshing.value = true;
@@ -340,7 +396,20 @@ onMounted(loadStatus);
         </div>
         <div class="hb-field">
           <label for="model">模型名</label>
-          <input id="model" v-model="form.llm_model" placeholder="qwen-plus" />
+          <input id="model" v-model="form.llm_model" list="hb-model-options" placeholder="qwen-plus" />
+          <datalist id="hb-model-options">
+            <option v-for="m in modelOptions" :key="m" :value="m"></option>
+          </datalist>
+          <div class="hb-inline-actions">
+            <button class="hb-btn hb-btn-sm" :disabled="loadingModels" @click="fetchModels">
+              {{ loadingModels ? '获取中…' : '获取模型' }}
+            </button>
+            <a v-if="monitorUrl" class="hb-btn hb-btn-sm hb-link-btn" :href="monitorUrl" target="_blank" rel="noopener">监测链接</a>
+            <button class="hb-btn hb-btn-sm" :disabled="loadingQuota" @click="queryQuota">
+              {{ loadingQuota ? '查询中…' : '查询剩余额度' }}
+            </button>
+          </div>
+          <span v-if="modelHint" class="hb-field-hint">{{ modelHint }}</span>
         </div>
         <div class="hb-field">
           <label for="timeout">超时（毫秒）</label>
@@ -352,6 +421,29 @@ onMounted(loadStatus);
         </div>
       </div>
       <p class="hb-hint" style="margin: 12px 0 0">{{ PRESETS[form.llm_provider]?.hint }}</p>
+
+      <div v-if="quotaInfo" class="hb-quota">
+        <div class="hb-quota-head">
+          <strong>额度监测 · {{ quotaInfo.model || '未设置模型' }}</strong>
+          <span class="hb-tag">{{ PRESETS[form.llm_provider]?.name || '自定义' }}</span>
+        </div>
+        <div class="hb-quota-grid">
+          <div><span>本插件已用（当前模型）</span><b>{{ (quotaInfo.usage?.modelTokens || 0).toLocaleString() }} tokens</b></div>
+          <div><span>当前模型调用</span><b>{{ quotaInfo.usage?.modelCalls || 0 }} 次</b></div>
+          <div v-if="quotaInfo.freeQuotaTokens > 0"><span>估算剩余</span><b>{{ (quotaInfo.estimate?.remaining || 0).toLocaleString() }} tokens</b></div>
+          <div><span>累计（全部模型）</span><b>{{ (quotaInfo.usage?.totalTokens || 0).toLocaleString() }} tokens</b></div>
+        </div>
+        <p class="hb-hint" style="margin: 10px 0 0">{{ quotaInfo.hint }}</p>
+        <p class="hb-hint" style="margin: 4px 0 0">
+          {{ quotaInfo.apiNote }}
+          <span v-if="quotaInfo.freeQuotaTokens > 0"> 估算 = 填写的免费总额度 − 本插件已用，仅供参考。</span>
+          <span v-else> 可在下方「高级设置」填写免费总额度以启用估算。</span>
+        </p>
+        <div v-if="quotaInfo.quotaUrl" class="hb-inline-actions">
+          <a class="hb-btn hb-btn-sm hb-link-btn" :href="quotaInfo.quotaUrl" target="_blank" rel="noopener">打开额度详情页</a>
+          <a class="hb-btn hb-btn-sm hb-link-btn" :href="quotaInfo.consoleUrl" target="_blank" rel="noopener">厂商控制台</a>
+        </div>
+      </div>
     </section>
 
     <section class="hb-card">
@@ -511,6 +603,10 @@ onMounted(loadStatus);
     <details class="hb-card">
       <summary>高级设置（一般不用改）</summary>
       <div class="hb-grid">
+        <div class="hb-field">
+          <label for="freequota">模型免费额度总量（tokens，可选）</label>
+          <input id="freequota" type="number" v-model.number="form.llm_free_quota_tokens" min="0" step="1000" placeholder="0 = 不估算" />
+        </div>
         <div class="hb-field">
           <label for="ttl">实体缓存时长（毫秒）</label>
           <input id="ttl" type="number" v-model.number="form.entity_ttl_ms" min="1000" step="1000" />
