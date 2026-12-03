@@ -72,6 +72,32 @@ body {
 .hb-quota-grid span { display: block; font-size: 11px; color: var(--hb-muted); }
 .hb-quota-grid b { font-size: 14px; color: var(--hb-brand-dark); }
 
+.hb-model-line { display: flex; gap: 10px; align-items: stretch; }
+.hb-model-line input { flex: 1; min-width: 0; }
+.hb-model-btn { flex: none; color: var(--hb-brand); font-weight: 600; white-space: nowrap; }
+.hb-refresh { font-size: 15px; margin-right: 2px; }
+.hb-conn {
+  display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 999px;
+  font-size: 11px; background: #eef2f4; color: var(--hb-muted); border: 1px solid var(--hb-line);
+}
+.hb-conn.ok { background: #e6f4ee; color: var(--hb-ok); border-color: #bfe3d3; }
+.hb-conn.err { background: #fdecea; color: var(--hb-err); border-color: #f3c9c5; }
+
+.hb-quota-remain {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 10px 12px; margin-bottom: 12px; background: #fff;
+  border: 1px solid var(--hb-line); border-radius: 8px;
+}
+.hb-quota-remain span { font-size: 12px; color: var(--hb-muted); }
+.hb-quota-remain b { font-size: 15px; color: var(--hb-brand-dark); }
+.hb-quota-remain small { font-size: 11px; font-weight: 400; color: var(--hb-muted); }
+.hb-quota-subtitle { font-size: 12px; color: var(--hb-muted); font-weight: 600; margin: 0 0 8px; }
+.hb-quota-days { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.hb-quota-day { display: grid; grid-template-columns: 46px 1fr 70px; gap: 8px; align-items: center; font-size: 11px; color: var(--hb-muted); }
+.hb-quota-day b { text-align: right; color: var(--hb-ink); font-weight: 600; }
+.hb-bar { height: 8px; background: #e8eff1; border-radius: 4px; overflow: hidden; }
+.hb-bar i { display: block; height: 100%; background: var(--hb-brand); border-radius: 4px; min-width: 2px; }
+
 .hb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px 18px; }
 .hb-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .hb-field > label { font-size: 12px; color: var(--hb-muted); font-weight: 600; }
