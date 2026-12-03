@@ -981,7 +981,6 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
         ok: true, provider, model: modelKey, base,
         consoleUrl: monitor.consoleUrl, quotaUrl: monitor.quotaUrl, hint: monitor.hint,
         apiSupported: false,
-        apiNote: '豆包/千问均未公开"剩余免费额度"查询 API，准确额度请以厂商控制台为准。',
         freeQuotaTokens: quotaTotal,
         usage: {
           modelTokens: modelUsage.total_tokens, modelCalls: modelUsage.calls,
