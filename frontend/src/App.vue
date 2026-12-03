@@ -91,10 +91,10 @@ const showEntities = ref(false);
 const excludedEntities = ref<any[]>([]);
 const showExcluded = ref(false);
 
-// v1.6.0：大模型列表与额度监测
+// v1.6.1：大模型列表与额度监测
 const modelOptions = ref<string[]>([]);
 const loadingModels = ref(false);
-const modelHint = ref('');
+const connectionState = ref<{ ok: boolean; text: string } | null>(null);
 const quotaInfo = ref<any>(null);
 const loadingQuota = ref(false);
 
@@ -244,22 +244,21 @@ function llmParams() {
   };
 }
 
-async function fetchModels() {
+async function detectAndFetchModels() {
   loadingModels.value = true;
-  modelHint.value = '';
+  connectionState.value = null;
+  const started = Date.now();
   try {
     const r = await apiPost('/llm/models', llmParams());
     const ids = (r.models || []).map((m: any) => String(m.id));
     modelOptions.value = ids.filter((v: string, i: number) => ids.indexOf(v) === i);
-    modelHint.value = r.count
-      ? `已获取 ${r.count} 个可用模型，可点击输入框右侧箭头选择。`
-      : '服务商返回空列表，请手动填写模型名。';
+    connectionState.value = { ok: true, text: `已连接 · ${Date.now() - started} ms` };
     if (!modelOptions.value.includes(form.llm_model) && !form.llm_model) {
       form.llm_model = modelOptions.value[0] || '';
     }
   } catch (e) {
     modelOptions.value = [];
-    modelHint.value = `获取失败：${messageOf(e)}`;
+    connectionState.value = { ok: false, text: `连接失败 · ${messageOf(e)}` };
   } finally {
     loadingModels.value = false;
   }
@@ -277,6 +276,12 @@ async function queryQuota() {
 }
 
 const monitorUrl = computed(() => String(status.value?.llm?.monitor?.quotaUrl || ''));
+
+function barWidth(tokens: number): string {
+  const days: any[] = quotaInfo.value?.daily || [];
+  const max = Math.max(1, ...days.map((d: any) => Number(d.total_tokens) || 0));
+  return `${Math.round((Number(tokens) || 0) * 100 / max)}%`;
+}
 
 async function refreshEntities() {
   refreshing.value = true;
@@ -394,22 +399,19 @@ onMounted(loadStatus);
           <label for="base">Base URL</label>
           <input id="base" v-model="form.llm_base_url" placeholder="https://…/v1" />
         </div>
-        <div class="hb-field">
-          <label for="model">模型名</label>
-          <input id="model" v-model="form.llm_model" list="hb-model-options" placeholder="qwen-plus" />
+        <div class="hb-field hb-model-field" style="grid-column: 1 / -1">
+          <label for="model">默认模型</label>
+          <div class="hb-model-line">
+            <input id="model" v-model="form.llm_model" list="hb-model-options" placeholder="手动填写模型名" />
+            <button class="hb-btn hb-model-btn" :disabled="loadingModels" @click="detectAndFetchModels">
+              <span class="hb-refresh">⟳</span> {{ loadingModels ? '检测中…' : '检测连接与获取模型' }}
+            </button>
+          </div>
           <datalist id="hb-model-options">
             <option v-for="m in modelOptions" :key="m" :value="m"></option>
           </datalist>
-          <div class="hb-inline-actions">
-            <button class="hb-btn hb-btn-sm" :disabled="loadingModels" @click="fetchModels">
-              {{ loadingModels ? '获取中…' : '获取模型' }}
-            </button>
-            <a v-if="monitorUrl" class="hb-btn hb-btn-sm hb-link-btn" :href="monitorUrl" target="_blank" rel="noopener">监测链接</a>
-            <button class="hb-btn hb-btn-sm" :disabled="loadingQuota" @click="queryQuota">
-              {{ loadingQuota ? '查询中…' : '查询剩余额度' }}
-            </button>
-          </div>
-          <span v-if="modelHint" class="hb-field-hint">{{ modelHint }}</span>
+          <span class="hb-field-hint">获取模型列表失败时，仍可手工填写模型名。</span>
+          <span v-if="connectionState" class="hb-conn" :class="connectionState.ok ? 'ok' : 'err'">{{ connectionState.text }}</span>
         </div>
         <div class="hb-field">
           <label for="timeout">超时（毫秒）</label>
@@ -421,23 +423,51 @@ onMounted(loadStatus);
         </div>
       </div>
       <p class="hb-hint" style="margin: 12px 0 0">{{ PRESETS[form.llm_provider]?.hint }}</p>
+      <div class="hb-inline-actions" style="margin-top: 12px">
+        <a v-if="monitorUrl" class="hb-btn hb-btn-sm hb-link-btn" :href="monitorUrl" target="_blank" rel="noopener">监测链接</a>
+        <button class="hb-btn hb-btn-sm" :disabled="loadingQuota" @click="queryQuota">
+          {{ loadingQuota ? '查询中…' : '查询剩余额度' }}
+        </button>
+      </div>
 
       <div v-if="quotaInfo" class="hb-quota">
         <div class="hb-quota-head">
           <strong>额度监测 · {{ quotaInfo.model || '未设置模型' }}</strong>
           <span class="hb-tag">{{ PRESETS[form.llm_provider]?.name || '自定义' }}</span>
         </div>
+
+        <div class="hb-quota-remain">
+          <span>当前模型剩余免费额度</span>
+          <b v-if="quotaInfo.freeQuotaTokens > 0">
+            {{ (quotaInfo.estimate?.remaining || 0).toLocaleString() }} tokens
+            <small>（估算）</small>
+          </b>
+          <b v-else>
+            暂无法实时获取
+            <small>（厂商未提供公开接口）</small>
+          </b>
+        </div>
+
+        <div class="hb-quota-subtitle">最近 7 天使用 token（北京时间）</div>
+        <div class="hb-quota-days">
+          <div v-for="d in quotaInfo.daily" :key="d.date" class="hb-quota-day">
+            <span>{{ d.date.slice(5) }}</span>
+            <div class="hb-bar"><i :style="{ width: barWidth(d.total_tokens) }"></i></div>
+            <b>{{ (d.total_tokens || 0).toLocaleString() }}</b>
+          </div>
+        </div>
+
         <div class="hb-quota-grid">
-          <div><span>本插件已用（当前模型）</span><b>{{ (quotaInfo.usage?.modelTokens || 0).toLocaleString() }} tokens</b></div>
+          <div><span>近 7 天合计</span><b>{{ (quotaInfo.last7DaysTokens || 0).toLocaleString() }} tokens</b></div>
+          <div><span>当前模型已用</span><b>{{ (quotaInfo.usage?.modelTokens || 0).toLocaleString() }} tokens</b></div>
           <div><span>当前模型调用</span><b>{{ quotaInfo.usage?.modelCalls || 0 }} 次</b></div>
-          <div v-if="quotaInfo.freeQuotaTokens > 0"><span>估算剩余</span><b>{{ (quotaInfo.estimate?.remaining || 0).toLocaleString() }} tokens</b></div>
           <div><span>累计（全部模型）</span><b>{{ (quotaInfo.usage?.totalTokens || 0).toLocaleString() }} tokens</b></div>
         </div>
         <p class="hb-hint" style="margin: 10px 0 0">{{ quotaInfo.hint }}</p>
         <p class="hb-hint" style="margin: 4px 0 0">
           {{ quotaInfo.apiNote }}
-          <span v-if="quotaInfo.freeQuotaTokens > 0"> 估算 = 填写的免费总额度 − 本插件已用，仅供参考。</span>
-          <span v-else> 可在下方「高级设置」填写免费总额度以启用估算。</span>
+          <span v-if="quotaInfo.freeQuotaTokens > 0"> 估算 = 填写的免费总额度 − 当前模型已用，仅供参考。</span>
+          <span v-else> 可在下方「高级设置」填写免费总额度以启用估算；7 天用量按实际 LLM 响应统计。</span>
         </p>
         <div v-if="quotaInfo.quotaUrl" class="hb-inline-actions">
           <a class="hb-btn hb-btn-sm hb-link-btn" :href="quotaInfo.quotaUrl" target="_blank" rel="noopener">打开额度详情页</a>
