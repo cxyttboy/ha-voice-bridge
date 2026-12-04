@@ -49,6 +49,8 @@ interface FormState {
   songloft_token: string;
   interrupt_xiaoai: boolean;
   voice_feedback: boolean;
+  music_passthrough: boolean;
+  music_keywords: string;
   exclude_mijia: boolean;
   mijia_keywords: string;
 }
@@ -75,6 +77,8 @@ const form = reactive<FormState>({
   songloft_token: '',
   interrupt_xiaoai: true,
   voice_feedback: true,
+  music_passthrough: true,
+  music_keywords: '',
   exclude_mijia: true,
   mijia_keywords: '',
 });
@@ -100,6 +104,14 @@ const connectionState = ref<{ ok: boolean; text: string } | null>(null);
 const quotaInfo = ref<any>(null);
 const loadingQuota = ref(false);
 
+// v1.7.1：解析记录路线标签配色——耗 token 用 warn 提醒，其余免 token 用 ok
+function routeTone(h: any): string {
+  if (h.action === 'ha-error') return 'err';
+  if (h.engine === 'llm') return 'warn';
+  if (['local', 'music', 'mijia', 'rule', 'rule-direct'].includes(h.engine)) return 'ok';
+  return '';
+}
+
 const stats = computed(() => {
   const s = status.value?.stat || {};
   return [
@@ -107,6 +119,7 @@ const stats = computed(() => {
     { label: '已执行', value: s.forwarded ?? 0 },
     { label: '本地直控(免token)', value: s.local ?? 0 },
     { label: '本地跳过(免token)', value: s.localSkip ?? 0 },
+    { label: '音乐放行(免token)', value: s.music ?? 0 },
     { label: '大模型决策', value: s.llm ?? 0 },
     { label: '规则回退', value: s.ruleFallback ?? 0 },
     { label: '规则直连', value: s.ruleDirect ?? 0 },
@@ -179,6 +192,8 @@ async function loadStatus() {
     form.songloft_token = songloftTokenConfigured.value ? c.songloft_token : '';
     form.interrupt_xiaoai = c.interrupt_xiaoai ?? s.voice?.interruptXiaoai ?? true;
     form.voice_feedback = c.voice_feedback ?? s.voice?.feedback ?? true;
+    form.music_passthrough = c.music_passthrough ?? s.music?.passthrough ?? true;
+    form.music_keywords = c.music_keywords ?? s.music?.keywords ?? '';
     form.exclude_mijia = c.exclude_mijia ?? s.mijia?.excluded ?? true;
     form.mijia_keywords = c.mijia_keywords ?? s.mijia?.keywords ?? '';
   } catch (e) {
@@ -209,6 +224,8 @@ async function saveConfig() {
       songloft_base_url: form.songloft_base_url.trim(),
       interrupt_xiaoai: form.interrupt_xiaoai,
       voice_feedback: form.voice_feedback,
+      music_passthrough: form.music_passthrough,
+      music_keywords: form.music_keywords.trim(),
       exclude_mijia: form.exclude_mijia,
       mijia_keywords: form.mijia_keywords.trim(),
     };
@@ -555,6 +572,25 @@ onMounted(loadStatus);
       </p>
     </section>
 
+    <section class="hb-card">
+      <h2>音乐放行</h2>
+      <p class="hb-hint">音乐、点歌类语音完全交给 Songloft 上的音乐插件处理，本插件不打断、不控制、不播报、不消耗 token。</p>
+      <div class="hb-grid">
+        <div class="hb-field" style="grid-column: 1 / -1">
+          <label class="hb-switch">
+            <input type="checkbox" v-model="form.music_passthrough" />
+            <span>音乐类语音直接放行（推荐开启）</span>
+          </label>
+          <span class="hb-field-hint">关闭后，音乐语句也会进入本插件的解析流程。</span>
+        </div>
+        <div class="hb-field" style="grid-column: 1 / -1">
+          <label for="mckw">补充音乐关键词（逗号分隔）</label>
+          <input id="mckw" v-model="form.music_keywords" placeholder="例如：来段戏曲, 放个播客, 朗读" />
+          <span class="hb-field-hint">内置已识别：播放、唱歌、听歌、点歌、下一首、歌单、音乐等常见说法。</span>
+        </div>
+      </div>
+    </section>
+
     <div class="hb-actions">
       <button class="hb-btn primary" :disabled="saving" @click="saveConfig">
         {{ saving ? '保存中…' : '保存配置' }}
@@ -569,7 +605,7 @@ onMounted(loadStatus);
 
     <section class="hb-card">
       <h2>解析测试</h2>
-      <p class="hb-hint">不执行设备控制，只查看这条命令会走本地还是大模型；本地能处理时不会调用接口、不消耗 token。</p>
+      <p class="hb-hint">不执行设备控制，只查看这条命令走哪条路线（音乐放行 / 米家跳过 / 本地直连 / 大模型）；本地能处理时不消耗 token。</p>
       <div class="hb-grid">
         <div class="hb-field" style="grid-column: 1 / -1">
           <label for="testtext">测试语句</label>
@@ -585,34 +621,37 @@ onMounted(loadStatus);
         该设备属于米家集成（{{ testResult.mijia.entity_id }}），插件会跳过，交给小爱控制。
       </div>
       <div v-if="testResult?.localFast?.used" class="hb-toast ok" style="position: static; margin: 12px 0">
-        本地通道处理（零 token）：{{ testResult.localFast.reason }}
-        <span v-if="testResult.localFast.command"> · {{ testResult.localFast.command.domain }}.{{ testResult.localFast.command.service }} {{ testResult.localFast.command.entity_id }}</span>
+        <template v-if="testResult.localFast.engine === 'music'">
+          音乐放行（零 token）：{{ testResult.localFast.note || '交给 Songloft 音乐插件处理，本插件不介入' }}
+        </template>
+        <template v-else>
+          {{ testResult.localFast.engine === 'mijia' ? '米家通道' : '本地通道' }}处理（零 token）：{{ testResult.localFast.reason }}
+          <span v-if="testResult.localFast.command"> · {{ testResult.localFast.command.domain }}.{{ testResult.localFast.command.service }} {{ testResult.localFast.command.entity_id }}</span>
+        </template>
       </div>
       <div v-if="testResult" class="hb-result">{{ JSON.stringify(testResult, null, 2) }}</div>
     </section>
 
     <section class="hb-card">
       <h2 class="hb-head-row">
-        <span>最近解析记录（{{ (status?.history || []).length }}/10）</span>
+        <span>最近解析记录（{{ (status?.history || []).length }}/{{ status?.historyLimit || 20 }}）</span>
         <button class="hb-btn hb-btn-sm" :disabled="refreshingHistory" @click="refreshHistory">
           {{ refreshingHistory ? '刷新中…' : '刷新' }}
         </button>
       </h2>
-      <p class="hb-hint">保留最近 10 次语音的解析与执行结果，重启后仍保留。</p>
+      <p class="hb-hint">保留最近 20 次语音的解析与执行结果，每条都标注处理路线，重启后仍保留。</p>
       <div v-if="!(status?.history || []).length" class="hb-hint">暂无记录。</div>
       <div v-else class="hb-table-wrap">
         <table class="hb-table">
           <thead>
-            <tr><th>时间</th><th>语音</th><th>引擎</th><th>结果</th><th>实体 / 服务</th><th>说明</th></tr>
+            <tr><th>时间</th><th>语音</th><th>处理路线</th><th>结果</th><th>实体 / 服务</th><th>说明</th></tr>
           </thead>
           <tbody>
             <tr v-for="(h, i) in status.history" :key="h.ts + '-' + i">
               <td class="hb-nowrap">{{ h.time }}</td>
               <td>{{ h.text }}</td>
               <td>
-                <span v-if="h.engine === 'local'" class="hb-tag ok">本地·免token</span>
-                <span v-else-if="h.engine === 'mijia'" class="hb-tag warn">米家·跳过</span>
-                <span v-else>{{ h.engine || '—' }}</span>
+                <span class="hb-tag" :class="routeTone(h)">{{ h.route || h.engine || '—' }}</span>
               </td>
               <td>
                 <span class="hb-tag" :class="h.action === 'forwarded' ? 'ok' : (h.action === 'ha-error' ? 'err' : 'warn')">
