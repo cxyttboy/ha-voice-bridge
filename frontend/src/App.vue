@@ -30,6 +30,7 @@ const PRESETS: Record<Provider, Preset> = {
 interface FormState {
   enabled: boolean;
   mode: Mode;
+  local_fast_path: boolean;
   llm_provider: Provider;
   llm_api_key: string;
   llm_base_url: string;
@@ -55,6 +56,7 @@ interface FormState {
 const form = reactive<FormState>({
   enabled: true,
   mode: 'llm',
+  local_fast_path: true,
   llm_provider: 'qwen',
   llm_api_key: '',
   llm_base_url: PRESETS.qwen.base,
@@ -103,6 +105,8 @@ const stats = computed(() => {
   return [
     { label: '收到语音', value: s.received ?? 0 },
     { label: '已执行', value: s.forwarded ?? 0 },
+    { label: '本地直控(免token)', value: s.local ?? 0 },
+    { label: '本地跳过(免token)', value: s.localSkip ?? 0 },
     { label: '大模型决策', value: s.llm ?? 0 },
     { label: '规则回退', value: s.ruleFallback ?? 0 },
     { label: '规则直连', value: s.ruleDirect ?? 0 },
@@ -153,6 +157,7 @@ async function loadStatus() {
     const c: any = s.config || {};
     form.enabled = c.enabled ?? s.enabled ?? true;
     form.mode = c.mode ?? s.mode ?? 'llm';
+    form.local_fast_path = c.local_fast_path ?? s.localFastPath ?? true;
     form.llm_provider = c.llm_provider ?? s.llm?.provider ?? 'qwen';
     keyConfigured.value = !!c.llm_api_key && c.llm_api_key !== '(未配置)';
     tokenConfigured.value = !!c.ha_token && c.ha_token !== '(未配置)';
@@ -189,6 +194,7 @@ async function saveConfig() {
     const payload: any = {
       enabled: form.enabled,
       mode: form.mode,
+      local_fast_path: form.local_fast_path,
       llm_provider: form.llm_provider,
       llm_base_url: form.llm_base_url.trim(),
       llm_model: form.llm_model.trim(),
@@ -369,7 +375,7 @@ onMounted(loadStatus);
         <div class="hb-field">
           <label for="mode">解析模式</label>
           <select id="mode" v-model="form.mode">
-            <option value="llm">大模型决策（推荐）</option>
+            <option value="llm">大模型兜底（推荐）</option>
             <option value="rule">关键词规则（免 API Key）</option>
           </select>
         </div>
@@ -418,6 +424,14 @@ onMounted(loadStatus);
         <div class="hb-field">
           <label for="temp">温度（0 最稳定）</label>
           <input id="temp" type="number" v-model.number="form.temperature" min="0" max="1" step="0.1" />
+        </div>
+        <div class="hb-field" style="grid-column: 1 / -1">
+          <label>省 Token 识别</label>
+          <label class="hb-switch">
+            <input type="checkbox" v-model="form.local_fast_path" />
+            <span>简单命令本地识别，不消耗 token</span>
+          </label>
+          <span class="hb-field-hint">米家设备与音乐/闲聊直接跳过；开灯、关空调、窗帘等明确命令本地直连 HA；只有复杂语句才调用大模型。</span>
         </div>
       </div>
       <p class="hb-hint" style="margin: 12px 0 0">{{ PRESETS[form.llm_provider]?.hint }}</p>
@@ -555,7 +569,7 @@ onMounted(loadStatus);
 
     <section class="hb-card">
       <h2>解析测试</h2>
-      <p class="hb-hint">不执行设备控制，只查看大模型与关键词规则分别会怎么解析。</p>
+      <p class="hb-hint">不执行设备控制，只查看这条命令会走本地还是大模型；本地能处理时不会调用接口、不消耗 token。</p>
       <div class="hb-grid">
         <div class="hb-field" style="grid-column: 1 / -1">
           <label for="testtext">测试语句</label>
@@ -569,6 +583,10 @@ onMounted(loadStatus);
       </div>
       <div v-if="testResult?.mijia?.skipped" class="hb-toast err" style="position: static; margin: 12px 0">
         该设备属于米家集成（{{ testResult.mijia.entity_id }}），插件会跳过，交给小爱控制。
+      </div>
+      <div v-if="testResult?.localFast?.used" class="hb-toast ok" style="position: static; margin: 12px 0">
+        本地通道处理（零 token）：{{ testResult.localFast.reason }}
+        <span v-if="testResult.localFast.command"> · {{ testResult.localFast.command.domain }}.{{ testResult.localFast.command.service }} {{ testResult.localFast.command.entity_id }}</span>
       </div>
       <div v-if="testResult" class="hb-result">{{ JSON.stringify(testResult, null, 2) }}</div>
     </section>
@@ -591,7 +609,11 @@ onMounted(loadStatus);
             <tr v-for="(h, i) in status.history" :key="h.ts + '-' + i">
               <td class="hb-nowrap">{{ h.time }}</td>
               <td>{{ h.text }}</td>
-              <td>{{ h.engine || '—' }}</td>
+              <td>
+                <span v-if="h.engine === 'local'" class="hb-tag ok">本地·免token</span>
+                <span v-else-if="h.engine === 'mijia'" class="hb-tag warn">米家·跳过</span>
+                <span v-else>{{ h.engine || '—' }}</span>
+              </td>
               <td>
                 <span class="hb-tag" :class="h.action === 'forwarded' ? 'ok' : (h.action === 'ha-error' ? 'err' : 'warn')">
                   {{ h.action === 'forwarded' ? '已执行' : h.action === 'ha-error' ? '失败' : h.action === 'duplicate' ? '去重跳过' : '跳过' }}
