@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.7.0 —— 本地优先、LLM 兜底的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.7.1 —— 本地优先、LLM 兜底的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -23,6 +23,9 @@
 //         厂商无公开额度 API，改为记录最近 7 天实际 token 消耗（按日持久化）。
 // v1.7.0 本地优先路由：米家/明确非控制意图/高置信度简单命令全部本地处理，零 token；
 //         仅规则无法确定的复杂语句才调用大模型，显著省额度。配置 local_fast_path 可关闭。
+// v1.7.1 音乐彻底放行：音乐/点歌/音频娱乐类语音一律不打断、不控 HA、不播报、不烧 token，
+//         全部交给 Songloft 上的音乐插件（如 miot 的音乐投放）处理，避免与音乐播放冲突。
+//         解析记录扩到 20 条，并新增清晰的「路线」字段（本地直连/大模型/音乐放行/米家跳过等）。
 //
 // payload（智能音箱插件推送）：
 //   { messages: [ { message: { timestamp_ms, response: { answer: [ { question, content } ] } } } ] }
@@ -85,6 +88,9 @@ interface BridgeConfig {
   songloft_token: string;    // Songloft 永久访问 Token，用于 interrupt / tts
   interrupt_xiaoai: boolean; // 控制意图命中后打断小爱默认回答
   voice_feedback: boolean;   // HA 执行后用音箱播报反馈
+  // v1.7.1 音乐放行：音乐类语音交给 Songloft 音乐插件，本插件完全不介入
+  music_passthrough: boolean;
+  music_keywords: string;    // 额外音乐关键词（逗号分隔），用于扩展放行的说法
   // v1.5.0 米家实体排除
   exclude_mijia: boolean;    // 排除 Xiaomi Home / 米家集成实体，避免重复控制
   mijia_keywords: string;    // 额外排除关键词（逗号分隔，匹配 entity_id 或友好名）
@@ -111,12 +117,14 @@ const DEFAULT_CONFIG: BridgeConfig = {
   songloft_token: '',
   interrupt_xiaoai: true,
   voice_feedback: true,
+  music_passthrough: true,
+  music_keywords: '',
   exclude_mijia: true,
   mijia_keywords: '',
 };
 const STORAGE_KEY = 'ha_bridge_cfg';
 const HISTORY_STORAGE_KEY = 'ha_bridge_history';
-const HISTORY_LIMIT = 10;
+const HISTORY_LIMIT = 20;
 
 async function loadConfig(): Promise<BridgeConfig> {
   let cfg: BridgeConfig;
@@ -603,6 +611,22 @@ function parseRule(raw: string, entities?: HaEntity[]): ParseResult {
 
 // ============ v1.7.0：本地优先路由判定 ============
 // 明确的音乐/闲聊/定时任务：属于小爱自带能力，不需要 HA，直接跳过且不调用 LLM。
+// v1.7.1：音乐/点歌/音频娱乐类语音一票放行——本插件完全不介入，交给 Songloft 音乐插件。
+// 命中即跳过，不打断小爱、不控 HA、不播报、不调用大模型。cfg.music_keywords 可补充关键词。
+function isMusicCommand(q: string, cfg: BridgeConfig): boolean {
+  if (cfg.music_passthrough === false) return false;
+  const t = String(q || '')
+    .replace(/^(你好小爱|小爱同学|小爱|小智)/, '')
+    .replace(/[，,。！!？?\s]/g, '');
+  if (!t) return false;
+  const extra = String(cfg.music_keywords || '').split(/[,，]/).map(s => s.trim()).filter(Boolean);
+  const hints = [...MUSIC_HINTS, ...extra];
+  if (hints.some(h => t.includes(h))) return true;
+  // "播放周杰伦的歌"这类：播放/点/放 + 歌/曲/专辑，但排除新闻/电影等视频内容
+  if (/(播放|点|放|唱|听|来)(一?首|一?段|个)?[^。]{0,12}(歌|歌曲|音乐|曲子|专辑|MV|mv)/.test(t)) return true;
+  return false;
+}
+
 function isNonControlIntent(q: string, parsed: ParseResult): boolean {
   if (parsed.reason === 'music-intent') return true;
   const t = String(q || '')
@@ -655,7 +679,7 @@ function isDuplicate(key: string, windowMs: number): boolean {
   return false;
 }
 
-let stat = { received: 0, parsed: 0, forwarded: 0, skipped: 0, llm: 0, ruleFallback: 0, ruleDirect: 0, local: 0, localSkip: 0, interrupted: 0, feedback: 0, failed: 0 };
+let stat = { received: 0, parsed: 0, forwarded: 0, skipped: 0, llm: 0, ruleFallback: 0, ruleDirect: 0, local: 0, localSkip: 0, music: 0, interrupted: 0, feedback: 0, failed: 0 };
 
 // ============ v1.6.0：LLM token 用量累计（按模型）============
 const LLM_USAGE_KEY = 'ha_bridge_llm_usage';
@@ -719,18 +743,32 @@ function recordLlmUsage(model: string, usage: any): void {
   songloft.storage.set(LLM_USAGE_KEY, llmUsage).catch(() => {});
 }
 
-// ============ v1.5.0：最近解析记录（最多 10 条，storage 持久化）============
+// ============ 最近解析记录（最多 20 条，storage 持久化）============
 interface HistoryEntry {
   ts: number;
   time: string;
   text: string;
   action: string;       // forwarded / skip / ha-error / duplicate
   reason: string;
-  engine?: string;      // llm / rule-direct / rule
+  engine?: string;      // llm / rule-direct / rule / local / music / mijia
+  route?: string;       // 中文路线标签：直接展示"走哪条路"
   entity_id?: string;
   service?: string;
   interrupted?: boolean;
   feedback?: string;
+}
+
+// v1.7.1：把处理结果翻译成一目了然的路线标签（含是否消耗 token）
+function routeLabel(action: string, engine?: string, reason?: string): string {
+  if (action === 'ha-error') return '执行失败（' + (engine === 'llm' ? '大模型' : engine === 'local' ? '本地' : '规则') + '路线）';
+  if (engine === 'mijia') return '米家跳过 · 交小爱 · 0 token';
+  if (engine === 'music') return '音乐放行 · 交 Songloft · 0 token';
+  if (engine === 'local') return action === 'forwarded' ? '本地直连 HA · 0 token' : '本地跳过 · 0 token';
+  if (engine === 'llm') return '大模型决策 · 直连 HA · 耗 token';
+  if (engine === 'rule-direct') return '规则直连 HA · 0 token';
+  if (engine === 'rule') return action === 'forwarded' ? '规则兜底 · 直连 HA · 0 token' : '规则跳过 · 0 token';
+  if (action === 'duplicate') return '去重跳过 · 0 token';
+  return `跳过${reason ? ' · ' + reason : ''} · 0 token`;
 }
 let history: HistoryEntry[] = [];
 
@@ -746,6 +784,7 @@ function recordHistory(entry: Omit<HistoryEntry, 'ts' | 'time'>): void {
   history.unshift({
     ts: now.getTime(),
     time: now.toLocaleString('zh-CN', { hour12: false }),
+    route: routeLabel(entry.action, entry.engine, entry.reason),
     ...entry,
   });
   if (history.length > HISTORY_LIMIT) history.length = HISTORY_LIMIT;
@@ -873,6 +912,13 @@ async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { a
     return { action: 'skip', reason: 'mijia-excluded', engine: 'mijia', entity_id: mj.entity_id, device: mj.friendly_name };
   }
 
+  // v1.7.1：音乐一票放行——在打断/控制之前，先判断是否音乐类语音。
+  // 交给 Songloft 上的音乐插件处理，本插件不打断小爱、不控 HA、不播报、不烧 token。
+  if (isMusicCommand(q, cfg)) {
+    stat.music++;
+    return { action: 'skip', reason: 'music-passthrough', engine: 'music', localPath: true };
+  }
+
   // v1.7.0：本地优先——规则预判一次，既用于快速打断，也用于本地直连判定。
   // 命中就立刻打断小爱默认回答，不等 LLM（晚打断容易出现两段回答叠在一起）。
   const fastParsed = parseRule(q, baseEntities);
@@ -947,15 +993,20 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.7.0',
+      version: '1.7.1',
       enabled: cfg.enabled,
       mode: cfg.mode,
       localFastPath: cfg.local_fast_path !== false,
       config: publicConfig(cfg),
+      historyLimit: HISTORY_LIMIT,
       mijia: {
         excluded: cfg.exclude_mijia !== false,
         keywords: cfg.mijia_keywords || '',
         excludedCount: entityCache?.excluded.length || 0,
+      },
+      music: {
+        passthrough: cfg.music_passthrough !== false,
+        keywords: cfg.music_keywords || '',
       },
       history,
       voice: {
@@ -1098,6 +1149,12 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       }
       detail.mijia = { skipped: false, excludedCount: entityCache?.excluded.length || 0 };
 
+      if (isMusicCommand(text, cfg)) {
+        detail.localFast = { used: true, engine: 'music', reason: 'music-passthrough', tokenCost: 0,
+          note: '音乐类语音：插件完全不介入，交给 Songloft 音乐插件处理' };
+        return json(detail);
+      }
+
       const fastParsed = parseRule(text, testEntities);
       detail.rule = fastParsed;
       if (fastParsed.command?.entity_id) detail.ruleDirect = ruleToCommand(fastParsed);
@@ -1170,7 +1227,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥接 v1.7.0 initialized (本地优先零token + LLM兜底 + 米家排除 + 解析记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
+  songloft.log.info('[HAVB] HA语音桥接 v1.7.1 initialized (音乐放行 + 本地优先零token + LLM兜底 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
