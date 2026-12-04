@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.6.1 —— LLM 驱动的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.7.0 —— 本地优先、LLM 兜底的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -21,6 +21,8 @@
 // v1.6.0 配置页大模型区域新增：拉取在线模型列表、厂商额度监测链接、剩余免费额度估算。
 // v1.6.1 模型区改为参考智能音箱插件布局（默认模型下拉 + 检测连接与获取模型 + 连接延迟）；
 //         厂商无公开额度 API，改为记录最近 7 天实际 token 消耗（按日持久化）。
+// v1.7.0 本地优先路由：米家/明确非控制意图/高置信度简单命令全部本地处理，零 token；
+//         仅规则无法确定的复杂语句才调用大模型，显著省额度。配置 local_fast_path 可关闭。
 //
 // payload（智能音箱插件推送）：
 //   { messages: [ { message: { timestamp_ms, response: { answer: [ { question, content } ] } } } ] }
@@ -74,7 +76,8 @@ interface BridgeConfig {
   // 兼容旧 webhook（规则引擎 fallback 用）
   ha_url: string;
   legacy_token: string;
-  mode: 'llm' | 'rule';      // llm=大模型决策（默认），rule=关键词规则
+  mode: 'llm' | 'rule';      // llm=大模型兜底（默认），rule=纯关键词规则
+  local_fast_path: boolean;  // v1.7.0：简单命令本地直连，不调用 LLM（零 token）
   dedup_window_ms: number;
   wake_required: boolean;
   // v1.4.0 语音闭环（智能音箱插件 miot）
@@ -101,6 +104,7 @@ const DEFAULT_CONFIG: BridgeConfig = {
   ha_url: '',
   legacy_token: '',
   mode: 'llm',
+  local_fast_path: true,
   dedup_window_ms: 4000,
   wake_required: false,
   songloft_base_url: 'http://songloft.local:58091',
@@ -430,7 +434,8 @@ const DOMAIN_KEYWORDS: Array<{ domain: string; words: string[] }> = [
   { domain: 'switch', words: ['插座', '开关', '排插', '电源'] },
   { domain: 'media_player', words: ['电视', '音响', '音箱', '播放器', '投影'] },
 ];
-const MUSIC_HINTS = ['播放', '唱歌', '听歌', '下一首', '上一首', '切歌', '音量', '歌单', '音乐'];
+// v1.7.0：音乐/点歌提示词。"音量"不再列入——它也可能是 media_player 音量控制，不能一律当音乐跳过。
+const MUSIC_HINTS = ['唱歌', '听歌', '下一首', '上一首', '切歌', '歌单', '音乐', '点歌', '来一首', '来首', '放一首', '放首', '唱首'];
 const ROOM_WORDS = ['客厅', '卧室', '主卧', '次卧', '书房', '厨房', '餐厅', '卫生间', '浴室', '阳台', '走廊', '玄关', '儿童房', '床头', '沙发'];
 const CN_DIGITS: Record<string, number> = { 零:0, 一:1, 二:2, 两:2, 三:3, 四:4, 五:5, 六:6, 七:7, 八:8, 九:9 };
 function cnToNumber(s: string): number | null {
@@ -517,7 +522,12 @@ function parseRule(raw: string, entities?: HaEntity[]): ParseResult {
   for (const w of WAKE_WORDS) while (text.startsWith(w)) text = text.slice(w.length);
   text = text.replace(/[，,。！!？?\s]/g, '');
   if (!text) return { command: null, reason: 'empty' };
-  if (MUSIC_HINTS.some(h => text.includes(h)) && !text.includes('灯') && !text.includes('窗帘')) return { command: null, reason: 'music-intent' };
+  // v1.7.0：只有整句没有任何可控设备词时才判为音乐/闲聊意图，
+  // 避免"电视音量调到30""打开电视播放新闻"这类控制命令被误当音乐跳过。
+  const hasControlDevice = DOMAIN_KEYWORDS.some(item => item.words.some(w => text.includes(w)));
+  if (!hasControlDevice && (MUSIC_HINTS.some(h => text.includes(h)) || /^播放/.test(text))) {
+    return { command: null, reason: 'music-intent' };
+  }
   let domain = '';
   for (const item of DOMAIN_KEYWORDS) if (item.words.some(w => text.includes(w))) { domain = item.domain; break; }
   if (!domain) return { command: null, reason: 'no-device-domain' };
@@ -590,6 +600,37 @@ function parseRule(raw: string, entities?: HaEntity[]): ParseResult {
   }
   return { command: cmd, reason: 'ok' };
 }
+
+// ============ v1.7.0：本地优先路由判定 ============
+// 明确的音乐/闲聊/定时任务：属于小爱自带能力，不需要 HA，直接跳过且不调用 LLM。
+function isNonControlIntent(q: string, parsed: ParseResult): boolean {
+  if (parsed.reason === 'music-intent') return true;
+  const t = String(q || '')
+    .replace(/^(你好小爱|小爱同学|小爱|小智)/, '')
+    .replace(/[，,。！!？?\s]/g, '');
+  if (!t) return true;
+  // 查询 / 闲聊 / 闹钟定时：都交给小爱，插件不介入、不烧 token
+  if (/^(现在)?几点|几点了|.*天气怎么样|今天.*天气|讲个笑话|讲个故事|设个闹钟|定个(时|闹钟)|倒计时|提醒我/.test(t)) return true;
+  return false;
+}
+
+// 高置信度简单命令才走本地直连；需要语义理解的一律留给 LLM。
+function isSimpleCommand(q: string, parsed: ParseResult, entities: HaEntity[]): boolean {
+  const c = parsed.command;
+  if (!c?.entity_id || !c.service) return false;
+  // 多设备/批量控制：规则只会挑一个实体，容易漏控，交给 LLM
+  if (/所有|全部|每个|各个|一起|同时|还有|以及|、|跟/.test(q)) return false;
+  // 模糊表达需要语义理解
+  if (/大概|大约|差不多|左右|稍微|有点儿/.test(q)) return false;
+  // 媒体内容/音量：规则只推 turn_on / media_play，容易错，交给 LLM
+  if (c.domain === 'media_player' && /音量|播放.*(歌|音乐|片|剧|电影|新闻)/.test(q)) return false;
+  // 只说泛类词（如"开灯"）且同类设备多个 → 有歧义，交给 LLM
+  const generic = /^(灯|灯光|空调|窗帘|热水器|风扇|插座|电视|开关)$/.test(c.device || '');
+  if (generic && entities.filter(e => e.domain === c.domain).length > 1) return false;
+  // 双重保险：entity_id 必须在当前可控列表内
+  return entities.some(e => e.entity_id === c.entity_id);
+}
+
 async function callLegacyWebhook(cmd: HaCommand, cfg: BridgeConfig): Promise<boolean> {
   const payload = { token: cfg.legacy_token, domain: cmd.domain, service: cmd.service, device: cmd.device, value: cmd.value, entity_id: cmd.entity_id || '' };
   try {
@@ -614,7 +655,7 @@ function isDuplicate(key: string, windowMs: number): boolean {
   return false;
 }
 
-let stat = { received: 0, parsed: 0, forwarded: 0, skipped: 0, llm: 0, ruleFallback: 0, ruleDirect: 0, interrupted: 0, feedback: 0, failed: 0 };
+let stat = { received: 0, parsed: 0, forwarded: 0, skipped: 0, llm: 0, ruleFallback: 0, ruleDirect: 0, local: 0, localSkip: 0, interrupted: 0, feedback: 0, failed: 0 };
 
 // ============ v1.6.0：LLM token 用量累计（按模型）============
 const LLM_USAGE_KEY = 'ha_bridge_llm_usage';
@@ -832,11 +873,29 @@ async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { a
     return { action: 'skip', reason: 'mijia-excluded', engine: 'mijia', entity_id: mj.entity_id, device: mj.friendly_name };
   }
 
-  // v1.4.0：先用极快的规则判断是不是控制意图，命中就立刻打断小爱默认回答，
-  // 不等 LLM（LLM 可能耗时 1-3 秒，晚打断容易出现两段回答叠在一起）。
+  // v1.7.0：本地优先——规则预判一次，既用于快速打断，也用于本地直连判定。
+  // 命中就立刻打断小爱默认回答，不等 LLM（晚打断容易出现两段回答叠在一起）。
+  const fastParsed = parseRule(q, baseEntities);
+  const fastCmd = fastParsed.command ? ruleToCommand(fastParsed) : null;
   let interrupted = false;
-  if (parseRule(q, baseEntities).command) {
-    interrupted = await interruptXiaoai(target, cfg);
+  if (fastParsed.command) interrupted = await interruptXiaoai(target, cfg);
+
+  // v1.7.0：明确的音乐/闲聊/定时任务 → 交给小爱，零 token
+  if (isNonControlIntent(q, fastParsed)) {
+    stat.localSkip++;
+    return { action: 'skip', reason: fastParsed.reason, engine: 'local', localPath: true };
+  }
+
+  // v1.7.0：高置信度简单命令 → 本地直连 HA，零 token
+  if (cfg.local_fast_path !== false && fastCmd && isSimpleCommand(q, fastParsed, baseEntities)) {
+    stat.local++;
+    const ok = await callHAService(fastCmd, cfg);
+    await speakFeedback(fastCmd, entityName(baseEntities, fastCmd.entity_id), ok, target, cfg);
+    return {
+      action: ok ? 'forwarded' : 'ha-error', engine: 'local', localPath: true,
+      command: fastParsed.command, entity_id: fastCmd.entity_id,
+      interrupted, feedback: cfg.voice_feedback,
+    };
   }
 
   let llmEntities: HaEntity[] = [];
@@ -888,9 +947,10 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.6.1',
+      version: '1.7.0',
       enabled: cfg.enabled,
       mode: cfg.mode,
+      localFastPath: cfg.local_fast_path !== false,
       config: publicConfig(cfg),
       mijia: {
         excluded: cfg.exclude_mijia !== false,
@@ -1026,14 +1086,37 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       const body = parseBody(req.body);
       const text = String(body.text || '');
       const cfg = await loadConfig();
-      let detail: any = { text, mode: cfg.mode };
+      let detail: any = { text, mode: cfg.mode, localFastPath: cfg.local_fast_path !== false };
       let testEntities: HaEntity[] = [];
+      try { testEntities = await entitiesForRule(cfg); } catch { /* 实体列表不可用时按空列表判定 */ }
+      // v1.7.0：与真实链路同序判定；本地能处理就直接返回，测试本身也不烧 token
+      const mj = await mijiaHit(text, cfg, testEntities);
+      if (mj) {
+        detail.mijia = { skipped: true, entity_id: mj.entity_id, device: mj.friendly_name, reason: '属于米家集成，交给小爱控制，插件跳过' };
+        detail.localFast = { used: true, engine: 'mijia', reason: 'mijia-excluded', tokenCost: 0 };
+        return json(detail);
+      }
+      detail.mijia = { skipped: false, excludedCount: entityCache?.excluded.length || 0 };
+
+      const fastParsed = parseRule(text, testEntities);
+      detail.rule = fastParsed;
+      if (fastParsed.command?.entity_id) detail.ruleDirect = ruleToCommand(fastParsed);
+      if (isNonControlIntent(text, fastParsed)) {
+        detail.localFast = { used: true, engine: 'local', reason: fastParsed.reason || 'non-control', tokenCost: 0 };
+        return json(detail);
+      }
+      const fastCmd = fastParsed.command ? ruleToCommand(fastParsed) : null;
+      if (cfg.local_fast_path !== false && fastCmd && isSimpleCommand(text, fastParsed, testEntities)) {
+        detail.localFast = { used: true, engine: 'local', reason: 'simple-command', tokenCost: 0, command: fastCmd };
+        return json(detail);
+      }
+      detail.localFast = { used: false, reason: '规则无法确定，需大模型解析复杂语句' };
+
       const llmConfigured = !!(cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model && cfg.ha_token);
       if (cfg.mode === 'llm' && llmConfigured) {
         try {
-          testEntities = await fetchEntities(cfg);
           const cmd = await parseWithLLM(text, cfg, testEntities);
-          detail.llm = cmd || { note: '无控制意图或置信度不足，已继续尝试规则兜底' };
+          detail.llm = cmd || { note: '无控制意图或置信度不足' };
           detail.entityCount = testEntities.length;
         } catch (e) { detail.llmError = String(e); }
       } else {
@@ -1043,15 +1126,6 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
         if (!cfg.ha_token) missing.push('HA 长期令牌');
         detail.llm = { note: `LLM 未启用（${missing.join('、')}），本次只跑规则兜底` };
       }
-      if (!testEntities.length) testEntities = await entitiesForRule(cfg);
-      detail.rule = parseRule(text, testEntities);
-      if (detail.rule.command?.entity_id) {
-        detail.ruleDirect = ruleToCommand(detail.rule);
-      }
-      const mj = await mijiaHit(text, cfg, testEntities);
-      detail.mijia = mj
-        ? { skipped: true, entity_id: mj.entity_id, device: mj.friendly_name, reason: '属于米家集成，交给小爱控制，插件跳过' }
-        : { skipped: false, excludedCount: entityCache?.excluded.length || 0 };
       return json(detail);
     } catch (e) { return json({ ok: false, error: String(e) }, 400); }
   }
@@ -1096,7 +1170,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥接 v1.6.1 initialized (LLM + 米家实体排除 + 解析记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
+  songloft.log.info('[HAVB] HA语音桥接 v1.7.0 initialized (本地优先零token + LLM兜底 + 米家排除 + 解析记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
