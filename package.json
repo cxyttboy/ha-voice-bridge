@@ -1,6 +1,6 @@
 {
   "name": "ha-voice-bridge",
-  "version": "1.6.1",
+  "version": "1.7.0",
   "description": "HA语音桥接：LLM 驱动的轻量 Home Assistant 语音桥接插件（带配置页）",
   "private": true,
   "scripts": {
