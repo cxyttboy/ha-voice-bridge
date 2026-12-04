@@ -1,7 +1,7 @@
 {
   "name": "HA语音桥接",
-  "version": "1.6.1",
-  "description": "HA语音桥接（LLM 驱动）：接收智能音箱的对话推送，实时拉取 HA 实体列表交给通义千问/豆包做意图解析并直接调用 HA 服务；自动排除米家集成实体避免双份控制；控制时打断小爱默认回答并播报执行反馈；自带可视化配置页、实体感知规则兜底与最近10次解析记录；支持检测连接与获取模型、厂商额度监测链接、剩余免费额度估算与最近7天token用量统计。",
+  "version": "1.7.0",
+  "description": "HA语音桥接（本地优先、省 token）：接收智能音箱的对话推送，米家设备/音乐/闲聊直接跳过，开灯关空调等简单命令本地直连 HA，只有复杂语句才调用通义千问/豆包；控制时打断小爱默认回答并播报执行反馈；自带可视化配置页、最近10次解析记录、模型检测与最近7天token用量统计。",
   "author": "Songloft 社区",
   "homepage": "https://github.com/cxyttboy/ha-voice-bridge",
   "license": "MIT",
@@ -14,5 +14,5 @@
     "net"
   ],
   "updateUrl": "https://raw.githubusercontent.com/cxyttboy/ha-voice-bridge/main/plugin.json",
-  "download_url": "https://github.com/cxyttboy/ha-voice-bridge/releases/download/v1.6.1/ha-voice-bridge.jsplugin.zip"
+  "download_url": "https://github.com/cxyttboy/ha-voice-bridge/releases/download/v1.7.0/ha-voice-bridge.jsplugin.zip"
 }
