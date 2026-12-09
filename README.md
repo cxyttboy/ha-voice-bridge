@@ -1,4 +1,4 @@
-[# HA语音桥接（ha-voice-bridge）
+# HA语音桥接（ha-voice-bridge）
 
 一个独立的 Songloft JS 插件：接收智能音箱插件（miot）推送的语音对话，**简单命令本地识别并直接调用 HA REST API，只有复杂语句才交给大模型**，执行完成后用音箱播报中文反馈。
 
@@ -7,7 +7,7 @@
 - 接收智能音箱插件的「对话 Webhook」，提取用户语音文本。
 - **音乐彻底放行**：音乐/点歌类语音完全交给 Songloft 音乐插件处理，本插件不打断、不控制、不播报、不消耗 token（`music_passthrough` 可关闭，支持补充关键词）。
 - **本地优先、省 token**：米家设备、闲聊/定时直接跳过；开灯、关空调、调窗帘等明确命令本地命中实体后直连 HA，均不消耗 token；只有多设备、批量、模糊表达、媒体内容等复杂语句才调用大模型（`local_fast_path` 可关闭）。
-- 实时拉取 HA 实体列表（带缓存），复杂语句交给 OpenAI 兼容大模型选择 `entity_id` 与服务。
+- 实时拉取 HA 实体列表（带缓存），复杂语句交给 OpenAI 兼容大模型选择 `entity_id` 与服务；调用前按房间/设备域/名称相关性裁剪到最多 40 个实体，进一步省 prompt token。
 - 直接调用 HA REST API，不经过米家；支持灯、窗帘、空调、热水器、风扇、开关、媒体播放器、场景、脚本等域。
 - 内置关键词规则引擎作为大模型的兜底与本地快速通道，按实体名匹配后直连 HA。
 - 控制意图命中后立即调用 `/mina/interrupt` 打断小爱默认回答；执行后调用 `/mina/tts` 播报反馈。
@@ -70,4 +70,3 @@ npm run build
 ## License
 
 MIT
-](https://github.com/cxyttboy/ha-voice-bridge/edit/main/README.md)
