@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.7.1 —— 本地优先、LLM 兜底的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.7.2 —— 本地优先、LLM 兜底、提示词设备裁剪的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -230,6 +230,46 @@ interface LlmCommand {
   reason: string;
 }
 
+// v1.7.2：LLM 提示词只带与当前语句相关的设备，避免整库实体把 prompt token 撑爆。
+// 实体很多时，全量列表既贵又容易让模型选错；这里按房间、设备域、名称重合度做轻量裁剪。
+const LLM_ENTITY_LIMIT = 40;
+
+function selectRelevantEntities(q: string, entities: HaEntity[], limit = LLM_ENTITY_LIMIT): HaEntity[] {
+  if (entities.length <= limit) return entities;
+  const text = String(q || '')
+    .replace(/^(你好小爱|小爱同学|小爱|小智)/, '')
+    .toLowerCase();
+  if (!text) return entities.slice(0, limit);
+
+  const rooms = ROOM_WORDS.filter(w => text.includes(w.toLowerCase()));
+  const domains = new Set<string>();
+  for (const rule of DOMAIN_KEYWORDS) {
+    if (rule.words.some(w => text.includes(w.toLowerCase()))) domains.add(rule.domain);
+  }
+
+  const scored = entities.map(entity => {
+    const name = String(entity.friendly_name || '').toLowerCase();
+    const id = String(entity.entity_id || '').toLowerCase();
+    const full = `${name} ${id}`;
+    let score = 0;
+    if (name && (text.includes(name) || name.includes(text))) score += 12;
+    for (const room of rooms) if (full.includes(room.toLowerCase())) score += 4;
+    for (const domain of domains) {
+      if (id.startsWith(`${domain}.`) || full.includes(domain)) score += 5;
+    }
+    const grams = new Set<string>();
+    for (let i = 0; i < name.length - 1; i++) grams.add(name.slice(i, i + 2));
+    let overlap = 0;
+    for (const gram of grams) if (text.includes(gram)) overlap++;
+    score += Math.min(overlap, 3);
+    return { entity, score };
+  }).filter(item => item.score > 0);
+
+  if (!scored.length) return entities.slice(0, limit);
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map(item => item.entity);
+}
+
 function buildSystemPrompt(entities: HaEntity[]): string {
   const lines = entities.map(e => `${e.entity_id} | ${e.friendly_name}`).join('\n');
   return `你是 Home Assistant 智能家居语音控制解析器。用户说一句中文，你从下面的设备列表中选出要控制的设备，输出严格 JSON。
@@ -264,10 +304,12 @@ async function parseWithLLM(text: string, cfg: BridgeConfig, entities: HaEntity[
   if (!cfg.llm_base_url || !cfg.llm_api_key || !cfg.llm_model) {
     throw new Error('LLM 未配置完整（llm_base_url / llm_api_key / llm_model）');
   }
+  const relevant = selectRelevantEntities(text, entities);
+  songloft.log.info(`[HAVB] LLM 设备裁剪：${entities.length} → ${relevant.length}（上限 ${LLM_ENTITY_LIMIT}）`);
   const body: any = {
     model: cfg.llm_model,
     messages: [
-      { role: 'system', content: buildSystemPrompt(entities) },
+      { role: 'system', content: buildSystemPrompt(relevant) },
       { role: 'user', content: text },
     ],
     temperature: cfg.temperature ?? 0,
@@ -993,7 +1035,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.7.1',
+      version: '1.7.2',
       enabled: cfg.enabled,
       mode: cfg.mode,
       localFastPath: cfg.local_fast_path !== false,
@@ -1175,6 +1217,11 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
           const cmd = await parseWithLLM(text, cfg, testEntities);
           detail.llm = cmd || { note: '无控制意图或置信度不足' };
           detail.entityCount = testEntities.length;
+          detail.llmEntitySelection = {
+            total: testEntities.length,
+            sent: selectRelevantEntities(text, testEntities).length,
+            limit: LLM_ENTITY_LIMIT,
+          };
         } catch (e) { detail.llmError = String(e); }
       } else {
         const missing: string[] = [];
@@ -1227,7 +1274,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥接 v1.7.1 initialized (音乐放行 + 本地优先零token + LLM兜底 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
+  songloft.log.info('[HAVB] HA语音桥接 v1.7.2 initialized (音乐放行 + 本地优先零token + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
