@@ -1,4 +1,4 @@
-# HA语音桥接（ha-voice-bridge）
+[# HA语音桥接（ha-voice-bridge）
 
 一个独立的 Songloft JS 插件：接收智能音箱插件（miot）推送的语音对话，**简单命令本地识别并直接调用 HA REST API，只有复杂语句才交给大模型**，执行完成后用音箱播报中文反馈。
 
@@ -70,3 +70,4 @@ npm run build
 ## License
 
 MIT
+](https://github.com/cxyttboy/ha-voice-bridge/edit/main/README.md)
