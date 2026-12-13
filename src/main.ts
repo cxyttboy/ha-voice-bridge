@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.7.2 —— 本地优先、LLM 兜底、提示词设备裁剪的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.7.3 —— 本地优先、LLM 兜底、提示词设备裁剪的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -478,6 +478,10 @@ const DOMAIN_KEYWORDS: Array<{ domain: string; words: string[] }> = [
   { domain: 'light', words: ['灯', '灯光', '照明', '台灯', '吊灯', '吸顶灯', '射灯', '氛围灯', '夜灯'] },
   { domain: 'cover', words: ['窗帘', '卷帘', '百叶', '遮阳'] },
   { domain: 'climate', words: ['空调', '冷气', '暖气', '温度', '制冷', '制热'] },
+  // v1.7.3：零冷水是独立于热水器本体的 switch 开关，必须排在 water_heater 之前，
+  // 否则「打开燃气热水器零冷水」会先命中 water_heater 域而误开热水器本体。
+  // 具体实体由 resolveRuleEntity 按友好名称精确匹配（零冷水 / 零冷水(点动)）。
+  { domain: 'switch', words: ['零冷水点动', '零冷水'] },
   // v1.3.0：燃气热水器 / 电热水器 都属于 HA 的 water_heater 域，必须排在 switch 之前
   { domain: 'water_heater', words: ['燃气热水器', '电热水器', '热水器', '洗澡水', '沐浴'] },
   { domain: 'fan', words: ['风扇', '电风扇', '循环扇', '换气扇'] },
@@ -1035,7 +1039,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.7.2',
+      version: '1.7.3',
       enabled: cfg.enabled,
       mode: cfg.mode,
       localFastPath: cfg.local_fast_path !== false,
@@ -1274,7 +1278,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥接 v1.7.2 initialized (音乐放行 + 本地优先零token + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
+  songloft.log.info('[HAVB] HA语音桥接 v1.7.3 initialized (零冷水独立开关识别 + 音乐放行 + 本地优先零token + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
