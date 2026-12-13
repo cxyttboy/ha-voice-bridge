@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥 v1.7.5 —— 本地优先、LLM 兜底、手动路由可控（支持通配符）、提示词设备裁剪的轻量 Home Assistant 语音桥插件
+// HA语音桥 v1.7.6 —— 本地优先、LLM 兜底、手动路由可控（关键词与实体双向通配符）、提示词设备裁剪的轻量 Home Assistant 语音桥插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -727,6 +727,17 @@ interface RouteDecision {
   binding?: { targets: Array<{ entity: HaEntity; cmd: LlmCommand }>; keyword: string; pattern: string };
 }
 
+// v1.7.6：关键词也支持通配符 —— * 匹配任意长度字符，? 匹配单个字符。
+// 不加 ^$ 锚点：关键词通常是整句话的一部分，例如「*打开热水器开关」匹配「帮我打开热水器开关」。
+// 无通配符时保持原有 includes 包含匹配，完全兼容旧配置。
+function matchKeyword(q: string, keyword: string): boolean {
+  const k = String(keyword || '').trim();
+  if (!k) return false;
+  if (!/[*?]/.test(k)) return q.includes(k);
+  const escaped = k.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  return new RegExp(escaped, 'i').test(q);
+}
+
 // v1.7.5：实体绑定支持通配符 —— * 匹配任意字符，? 匹配单个字符；
 // 同时匹配 entity_id 与 friendly_name，可写中文名；命中多个时全部控制。
 function matchBindingEntities(pattern: string, entities: HaEntity[]): HaEntity[] {
@@ -764,7 +775,8 @@ function parseRouteRules(cfg: BridgeConfig): RouteRule[] {
 
 function decideRoute(q: string, cfg: BridgeConfig, entities: HaEntity[]): RouteDecision {
   for (const rule of parseRouteRules(cfg)) {
-    const kw = rule.keywords.find(k => q.includes(k));
+    // v1.7.6：关键词支持 * ? 通配符；无通配符时仍是普通包含匹配
+    const kw = rule.keywords.find(k => matchKeyword(q, k));
     if (!kw) continue;
     if (rule.kind === 'entity' && rule.entity_id) {
       const hits = matchBindingEntities(rule.entity_id, entities);
@@ -1156,7 +1168,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥',
-      version: '1.7.5',
+      version: '1.7.6',
       enabled: cfg.enabled,
       mode: cfg.mode,
       localFastPath: cfg.local_fast_path !== false,
@@ -1430,7 +1442,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥 v1.7.5 initialized (手动路由: 指定实体含通配符/强制本地/强制大模型/合并解析模式 + 零冷水识别 + 音乐放行 + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
+  songloft.log.info('[HAVB] HA语音桥 v1.7.6 initialized (手动路由: 关键词与实体双向通配符/强制本地/强制大模型/合并解析模式 + 零冷水识别 + 音乐放行 + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
