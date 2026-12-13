@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.7.4 —— 本地优先、LLM 兜底、手动路由可控、提示词设备裁剪的轻量 Home Assistant 语音桥接插件
+// HA语音桥 v1.7.5 —— 本地优先、LLM 兜底、手动路由可控（支持通配符）、提示词设备裁剪的轻量 Home Assistant 语音桥插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -724,7 +724,23 @@ interface RouteDecision {
   forceLocal?: boolean;
   keyword?: string;
   rule?: RouteRule;
-  binding?: { entity: HaEntity; cmd: LlmCommand; keyword: string };
+  binding?: { targets: Array<{ entity: HaEntity; cmd: LlmCommand }>; keyword: string; pattern: string };
+}
+
+// v1.7.5：实体绑定支持通配符 —— * 匹配任意字符，? 匹配单个字符；
+// 同时匹配 entity_id 与 friendly_name，可写中文名；命中多个时全部控制。
+function matchBindingEntities(pattern: string, entities: HaEntity[]): HaEntity[] {
+  const p = String(pattern || '').trim();
+  if (!p) return [];
+  if (!/[*?]/.test(p)) {
+    const exact = entities.filter(e => e.entity_id === p || e.friendly_name === p);
+    if (exact.length) return exact;
+    // 无通配符时也允许友好名包含匹配（写中文名更方便）
+    return entities.filter(e => e.friendly_name.includes(p));
+  }
+  const escaped = p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  const re = new RegExp(`^${escaped}$`, 'i');
+  return entities.filter(e => re.test(e.entity_id) || re.test(e.friendly_name));
 }
 
 function parseRouteRules(cfg: BridgeConfig): RouteRule[] {
@@ -738,7 +754,8 @@ function parseRouteRules(cfg: BridgeConfig): RouteRule[] {
     const t = line.trim();
     if (!t) continue;
     // 格式：关键词 => entity_id  或  关键词 => entity_id|service
-    const m = t.match(/^(.+?)\s*=>\s*([a-z_]+\.[^\s|]+)(?:\s*\|\s*([a-z_]+))?$/i);
+    // v1.7.5：支持通配符 * ? 与中文友好名，故不再限制必须以域名前缀开头
+    const m = t.match(/^(.+?)\s*=>\s*([^\s|]+)(?:\s*\|\s*([a-z_]+))?$/i);
     if (m) rules.push({ kind: 'entity', keywords: [m[1].trim()], entity_id: m[2].trim(), service: m[3] || '' });
   }
   const order: Record<RouteRule['kind'], number> = { entity: 0, local: 1, llm: 2 };
@@ -750,14 +767,19 @@ function decideRoute(q: string, cfg: BridgeConfig, entities: HaEntity[]): RouteD
     const kw = rule.keywords.find(k => q.includes(k));
     if (!kw) continue;
     if (rule.kind === 'entity' && rule.entity_id) {
-      const e = entities.find(x => x.entity_id === rule.entity_id);
-      if (e) {
-        const svc = rule.service || (/关闭|关掉|关|停止|off/i.test(q) ? 'turn_off' : 'turn_on');
-        const cmd: LlmCommand = {
-          entity_id: e.entity_id, domain: e.domain, service: svc,
-          service_data: {}, confidence: 1, reason: `手动指定实体「${kw}」`,
-        };
-        return { forceLocal: true, keyword: kw, rule, binding: { entity: e, cmd, keyword: kw } };
+      const hits = matchBindingEntities(rule.entity_id, entities);
+      if (hits.length) {
+        // v1.7.5：先剔除「开关」这个词本身，避免「打开热水器开关」被「关」误判为 turn_off
+        const intentText = q.replace(/开关/g, '');
+        const svc = rule.service || (/关闭|关掉|关|停止|off/i.test(intentText) ? 'turn_off' : 'turn_on');
+        const targets = hits.map(e => ({
+          entity: e,
+          cmd: {
+            entity_id: e.entity_id, domain: e.domain, service: svc,
+            service_data: {}, confidence: 1, reason: `手动指定实体「${kw}」`,
+          } as LlmCommand,
+        }));
+        return { forceLocal: true, keyword: kw, rule, binding: { targets, keyword: kw, pattern: rule.entity_id } };
       }
       // 绑定了实体但 HA 列表里找不到：不静默降级，记录出来便于排查
       return { forceLlm: true, keyword: kw, rule };
@@ -1037,15 +1059,22 @@ async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { a
   const route = decideRoute(q, cfg, baseEntities);
   let interrupted = false;
 
-  // 指定实体绑定：直接打目标实体，不经过规则/大模型，零 token
+  // 指定实体绑定：直接打目标实体（支持通配符命中多个），不经过规则/大模型，零 token
   if (route.binding) {
     interrupted = await interruptXiaoai(target, cfg);
-    const ok = await callHAService(route.binding.cmd, cfg);
-    await speakFeedback(route.binding.cmd, entityName(baseEntities, route.binding.entity.entity_id), ok, target, cfg);
-    songloft.log.info(`[HAVB] 手动指定实体 ${route.binding.entity.entity_id} -> ${route.binding.cmd.service} (${route.keyword})`);
+    let ok = true;
+    const entityIds: string[] = [];
+    for (const t of route.binding.targets) {
+      const one = await callHAService(t.cmd, cfg);
+      if (!one) ok = false;
+      entityIds.push(t.entity.entity_id);
+    }
+    const first = route.binding.targets[0];
+    await speakFeedback(first.cmd, entityIds.length > 1 ? `${entityIds.length} 个设备` : entityName(baseEntities, first.entity.entity_id), ok, target, cfg);
+    songloft.log.info(`[HAVB] 手动指定实体 ${route.binding.pattern} -> ${entityIds.length} 个: ${entityIds.join(',')} / ${first.cmd.service} (${route.keyword})`);
     return {
       action: ok ? 'forwarded' : 'ha-error', engine: 'binding', localPath: true,
-      command: route.binding.cmd, entity_id: route.binding.entity.entity_id,
+      command: first.cmd, entity_id: entityIds.join(','), entity_ids: entityIds,
       interrupted, feedback: cfg.voice_feedback, manualKeyword: route.keyword,
     };
   }
@@ -1126,8 +1155,8 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     const cfg = await loadConfig();
     return json({
       plugin: 'ha-voice-bridge',
-      displayName: 'HA语音桥接',
-      version: '1.7.4',
+      displayName: 'HA语音桥',
+      version: '1.7.5',
       enabled: cfg.enabled,
       mode: cfg.mode,
       localFastPath: cfg.local_fast_path !== false,
@@ -1287,12 +1316,17 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
         source: testRoute.rule ? `手动规则(${testRoute.rule.kind})` : `全局优先(${cfg.route_priority || 'local'})`,
         keyword: testRoute.keyword || '', forceLlm: !!testRoute.forceLlm,
         forceLocal: !!testRoute.forceLocal,
-        binding: testRoute.binding ? { entity_id: testRoute.binding.entity.entity_id, service: testRoute.binding.cmd.service } : null,
+        binding: testRoute.binding ? {
+          pattern: testRoute.binding.pattern,
+          matched: testRoute.binding.targets.length,
+          targets: testRoute.binding.targets.map(t => ({ entity_id: t.entity.entity_id, service: t.cmd.service })),
+        } : null,
       };
       if (testRoute.binding) {
         detail.localFast = {
           used: true, engine: 'binding', reason: '手动指定实体', tokenCost: 0,
-          command: testRoute.binding.cmd,
+          command: testRoute.binding.targets[0].cmd,
+          matched: testRoute.binding.targets.length,
         };
         return json(detail);
       }
@@ -1396,7 +1430,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥接 v1.7.4 initialized (手动路由: 指定实体/强制本地/强制大模型/优先路线 + 零冷水识别 + 音乐放行 + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
+  songloft.log.info('[HAVB] HA语音桥 v1.7.5 initialized (手动路由: 指定实体含通配符/强制本地/强制大模型/合并解析模式 + 零冷水识别 + 音乐放行 + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
