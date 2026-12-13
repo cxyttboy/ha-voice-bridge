@@ -3,6 +3,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { apiGet, apiPost, messageOf } from './api';
 
 type Mode = 'llm' | 'rule';
+type ModeChoice = 'local-first' | 'llm-first' | 'rule-only';
 type Provider = 'qwen' | 'doubao' | 'custom';
 
 interface Preset { name: string; base: string; model: string; hint: string }
@@ -31,6 +32,10 @@ interface FormState {
   enabled: boolean;
   mode: Mode;
   local_fast_path: boolean;
+  route_priority: 'local' | 'llm';
+  force_llm_keywords: string;
+  force_local_keywords: string;
+  entity_bindings: string;
   llm_provider: Provider;
   llm_api_key: string;
   llm_base_url: string;
@@ -59,6 +64,10 @@ const form = reactive<FormState>({
   enabled: true,
   mode: 'llm',
   local_fast_path: true,
+  route_priority: 'local',
+  force_llm_keywords: '',
+  force_local_keywords: '',
+  entity_bindings: '',
   llm_provider: 'qwen',
   llm_api_key: '',
   llm_base_url: PRESETS.qwen.base,
@@ -140,6 +149,16 @@ const llmReady = computed(() => !!(
 ));
 const haReady = computed(() => tokenConfigured.value || !!(form.ha_token.trim() && !isMasked(form.ha_token)));
 
+// v1.7.5：解析模式与控制路线合并为一个三档选择，读写仍映射到 mode + route_priority 两个后端字段
+const modeChoice = computed<ModeChoice>({
+  get: () => form.mode === 'rule' ? 'rule-only' : (form.route_priority === 'llm' ? 'llm-first' : 'local-first'),
+  set: (v: ModeChoice) => {
+    if (v === 'rule-only') { form.mode = 'rule'; form.route_priority = 'local'; }
+    else if (v === 'llm-first') { form.mode = 'llm'; form.route_priority = 'llm'; }
+    else { form.mode = 'llm'; form.route_priority = 'local'; }
+  },
+});
+
 function notify(kind: 'ok' | 'err', text: string) {
   toast.value = { kind, text };
   window.setTimeout(() => {
@@ -171,6 +190,10 @@ async function loadStatus() {
     form.enabled = c.enabled ?? s.enabled ?? true;
     form.mode = c.mode ?? s.mode ?? 'llm';
     form.local_fast_path = c.local_fast_path ?? s.localFastPath ?? true;
+    form.route_priority = c.route_priority ?? 'local';
+    form.force_llm_keywords = c.force_llm_keywords ?? '';
+    form.force_local_keywords = c.force_local_keywords ?? '';
+    form.entity_bindings = c.entity_bindings ?? '';
     form.llm_provider = c.llm_provider ?? s.llm?.provider ?? 'qwen';
     keyConfigured.value = !!c.llm_api_key && c.llm_api_key !== '(未配置)';
     tokenConfigured.value = !!c.ha_token && c.ha_token !== '(未配置)';
@@ -210,6 +233,10 @@ async function saveConfig() {
       enabled: form.enabled,
       mode: form.mode,
       local_fast_path: form.local_fast_path,
+      route_priority: form.route_priority,
+      force_llm_keywords: form.force_llm_keywords,
+      force_local_keywords: form.force_local_keywords,
+      entity_bindings: form.entity_bindings,
       llm_provider: form.llm_provider,
       llm_base_url: form.llm_base_url.trim(),
       llm_model: form.llm_model.trim(),
@@ -342,7 +369,7 @@ onMounted(loadStatus);
       <div class="hb-brand">
         <div class="hb-logo">HA</div>
         <div>
-          <h1>HA语音桥接</h1>
+          <h1>HA语音桥</h1>
           <p>小爱音箱语音 → 大模型意图解析 → Home Assistant 设备控制</p>
         </div>
       </div>
@@ -389,13 +416,41 @@ onMounted(loadStatus);
             <span>接收并处理智能音箱推送的语音</span>
           </label>
         </div>
+      </div>
+    </section>
+
+    <section class="hb-card">
+      <h2>控制路线</h2>
+      <p class="hb-hint">决定一句话优先由本地规则还是大模型处理。手动规则优先级：指定实体 &gt; 强制本地 &gt; 强制大模型 &gt; 解析模式。</p>
+      <div class="hb-grid">
         <div class="hb-field">
-          <label for="mode">解析模式</label>
-          <select id="mode" v-model="form.mode">
-            <option value="llm">大模型兜底（推荐）</option>
-            <option value="rule">关键词规则（免 API Key）</option>
+          <label for="mode_choice">解析模式</label>
+          <select id="mode_choice" v-model="modeChoice">
+            <option value="local-first">本地优先（推荐，省 token）</option>
+            <option value="llm-first">大模型优先（理解更灵活，消耗 token）</option>
+            <option value="rule-only">纯本地规则（免 API Key）</option>
           </select>
+          <span class="hb-field-hint">本地优先：明确命令零 token，复杂语句才升级到大模型。纯本地规则：完全不调用大模型。</span>
         </div>
+        <div class="hb-field">
+          <label for="force_local_keywords">强制走本地的关键词</label>
+          <input id="force_local_keywords" v-model="form.force_local_keywords" placeholder="例：零冷水,书房空调" />
+          <span class="hb-field-hint">逗号分隔；命中就用规则直连 HA，不调用大模型。支持通配符 <code>*</code>（任意字符）和 <code>?</code>（单个字符），如 <code>*打开热水器</code>。</span>
+        </div>
+        <div class="hb-field">
+          <label for="force_llm_keywords">强制走大模型的关键词</label>
+          <input id="force_llm_keywords" v-model="form.force_llm_keywords" placeholder="例：调暗一点,帮我设置" />
+          <span class="hb-field-hint">逗号分隔；命中就跳过本地快路径，交给大模型理解。支持通配符 <code>*</code> 和 <code>?</code>。</span>
+        </div>
+        <div class="hb-field" style="grid-column: 1 / -1">
+          <label for="entity_bindings">手动指定实体（每行一条）</label>
+          <textarea id="entity_bindings" v-model="form.entity_bindings" rows="4"
+            placeholder="打开零冷水 =&gt; switch.208907214628029_zero_cold_water&#10;关闭零冷水 =&gt; switch.208907214628029_zero_cold_water|turn_off&#10;客厅灯 =&gt; light.living"></textarea>
+          <span class="hb-field-hint">格式「关键词 =&gt; 实体ID」，可加「|服务名」固定服务。<b>关键词</b>和<b>实体ID</b>都支持通配符 <code>*</code>（任意字符）和 <code>?</code>（单个字符），也可写中文设备名；关键词加 <code>*</code> 可吞掉「帮我 / 请 / 小爱同学」等前缀，命中多个实体会一起控制，零 token。一行一条，关键词不要用逗号。例：<code>*打开热水器开关 =&gt; switch.water_heater</code>、<code>所有灯 =&gt; light.*</code></span>
+        </div>
+      </div>
+      <div class="hb-inline-actions" style="margin-top: 12px">
+        <button class="hb-btn hb-btn-sm" :disabled="saving" @click="saveConfig">{{ saving ? '保存中…' : '保存路线设置' }}</button>
       </div>
     </section>
 
@@ -617,6 +672,13 @@ onMounted(loadStatus);
           {{ testing ? '解析中…' : '测试解析' }}
         </button>
       </div>
+      <div v-if="testResult?.routeDecision" class="hb-toast" style="position: static; margin: 12px 0">
+        路线来源：{{ testResult.routeDecision.source }}
+        <template v-if="testResult.routeDecision.keyword"> · 命中关键词「{{ testResult.routeDecision.keyword }}」</template>
+        <template v-if="testResult.routeDecision.binding"> · 指定实体 {{ testResult.routeDecision.binding.entity_id }} / {{ testResult.routeDecision.binding.service }}</template>
+        <template v-else-if="testResult.routeDecision.forceLlm"> · 强制大模型</template>
+        <template v-else-if="testResult.routeDecision.forceLocal"> · 强制本地</template>
+      </div>
       <div v-if="testResult?.mijia?.skipped" class="hb-toast err" style="position: static; margin: 12px 0">
         该设备属于米家集成（{{ testResult.mijia.entity_id }}），插件会跳过，交给小爱控制。
       </div>
@@ -625,7 +687,7 @@ onMounted(loadStatus);
           音乐放行（零 token）：{{ testResult.localFast.note || '交给 Songloft 音乐插件处理，本插件不介入' }}
         </template>
         <template v-else>
-          {{ testResult.localFast.engine === 'mijia' ? '米家通道' : '本地通道' }}处理（零 token）：{{ testResult.localFast.reason }}
+          {{ testResult.localFast.engine === 'mijia' ? '米家通道' : testResult.localFast.engine === 'binding' ? '指定实体' : '本地通道' }}处理（零 token）：{{ testResult.localFast.reason }}
           <span v-if="testResult.localFast.command"> · {{ testResult.localFast.command.domain }}.{{ testResult.localFast.command.service }} {{ testResult.localFast.command.entity_id }}</span>
         </template>
       </div>
