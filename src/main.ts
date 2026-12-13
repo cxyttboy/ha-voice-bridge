@@ -1,6 +1,6 @@
 /// <reference types="@songloft/plugin-sdk" />
 //
-// HA语音桥接 v1.7.3 —— 本地优先、LLM 兜底、提示词设备裁剪的轻量 Home Assistant 语音桥接插件
+// HA语音桥接 v1.7.4 —— 本地优先、LLM 兜底、手动路由可控、提示词设备裁剪的轻量 Home Assistant 语音桥接插件
 //
 // 职责：接收智能音箱插件通过「对话 Webhook」推送的语音文本，
 //   1) 实时拉取 HA 实体列表（带缓存）
@@ -81,6 +81,11 @@ interface BridgeConfig {
   legacy_token: string;
   mode: 'llm' | 'rule';      // llm=大模型兜底（默认），rule=纯关键词规则
   local_fast_path: boolean;  // v1.7.0：简单命令本地直连，不调用 LLM（零 token）
+  // v1.7.4：手动路由控制
+  route_priority: 'local' | 'llm'; // 全局优先路线：local=本地优先（默认），llm=大模型优先
+  force_llm_keywords: string;     // 命中即强制走大模型（逗号分隔）
+  force_local_keywords: string;   // 命中即强制走本地规则直连（逗号分隔）
+  entity_bindings: string;        // 指定实体：每行「关键词 => entity_id」或「关键词 => entity_id|service」
   dedup_window_ms: number;
   wake_required: boolean;
   // v1.4.0 语音闭环（智能音箱插件 miot）
@@ -111,6 +116,10 @@ const DEFAULT_CONFIG: BridgeConfig = {
   legacy_token: '',
   mode: 'llm',
   local_fast_path: true,
+  route_priority: 'local',
+  force_llm_keywords: '',
+  force_local_keywords: '',
+  entity_bindings: '',
   dedup_window_ms: 4000,
   wake_required: false,
   songloft_base_url: 'http://songloft.local:58091',
@@ -689,7 +698,8 @@ function isSimpleCommand(q: string, parsed: ParseResult, entities: HaEntity[]): 
   const c = parsed.command;
   if (!c?.entity_id || !c.service) return false;
   // 多设备/批量控制：规则只会挑一个实体，容易漏控，交给 LLM
-  if (/所有|全部|每个|各个|一起|同时|还有|以及|、|跟/.test(q)) return false;
+  // v1.7.4：补上「和」——「打开燃气热水器和零冷水」属多设备，交给上层路由处理
+  if (/所有|全部|每个|各个|一起|同时|还有|以及|、|跟|和/.test(q)) return false;
   // 模糊表达需要语义理解
   if (/大概|大约|差不多|左右|稍微|有点儿/.test(q)) return false;
   // 媒体内容/音量：规则只推 turn_on / media_play，容易错，交给 LLM
@@ -699,6 +709,63 @@ function isSimpleCommand(q: string, parsed: ParseResult, entities: HaEntity[]): 
   if (generic && entities.filter(e => e.domain === c.domain).length > 1) return false;
   // 双重保险：entity_id 必须在当前可控列表内
   return entities.some(e => e.entity_id === c.entity_id);
+}
+
+// ============ v1.7.4：手动路由控制 ============
+// 优先级：指定实体 > 强制本地 > 强制大模型 > 全局优先路线
+interface RouteRule {
+  kind: 'entity' | 'local' | 'llm';
+  keywords: string[];
+  entity_id?: string;
+  service?: string;
+}
+interface RouteDecision {
+  forceLlm?: boolean;
+  forceLocal?: boolean;
+  keyword?: string;
+  rule?: RouteRule;
+  binding?: { entity: HaEntity; cmd: LlmCommand; keyword: string };
+}
+
+function parseRouteRules(cfg: BridgeConfig): RouteRule[] {
+  const kws = (s: string) => String(s || '').split(/[,，]/).map(x => x.trim()).filter(Boolean);
+  const rules: RouteRule[] = [];
+  const llm = kws(cfg.force_llm_keywords);
+  if (llm.length) rules.push({ kind: 'llm', keywords: llm });
+  const local = kws(cfg.force_local_keywords);
+  if (local.length) rules.push({ kind: 'local', keywords: local });
+  for (const line of String(cfg.entity_bindings || '').split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    // 格式：关键词 => entity_id  或  关键词 => entity_id|service
+    const m = t.match(/^(.+?)\s*=>\s*([a-z_]+\.[^\s|]+)(?:\s*\|\s*([a-z_]+))?$/i);
+    if (m) rules.push({ kind: 'entity', keywords: [m[1].trim()], entity_id: m[2].trim(), service: m[3] || '' });
+  }
+  const order: Record<RouteRule['kind'], number> = { entity: 0, local: 1, llm: 2 };
+  return rules.sort((a, b) => order[a.kind] - order[b.kind]);
+}
+
+function decideRoute(q: string, cfg: BridgeConfig, entities: HaEntity[]): RouteDecision {
+  for (const rule of parseRouteRules(cfg)) {
+    const kw = rule.keywords.find(k => q.includes(k));
+    if (!kw) continue;
+    if (rule.kind === 'entity' && rule.entity_id) {
+      const e = entities.find(x => x.entity_id === rule.entity_id);
+      if (e) {
+        const svc = rule.service || (/关闭|关掉|关|停止|off/i.test(q) ? 'turn_off' : 'turn_on');
+        const cmd: LlmCommand = {
+          entity_id: e.entity_id, domain: e.domain, service: svc,
+          service_data: {}, confidence: 1, reason: `手动指定实体「${kw}」`,
+        };
+        return { forceLocal: true, keyword: kw, rule, binding: { entity: e, cmd, keyword: kw } };
+      }
+      // 绑定了实体但 HA 列表里找不到：不静默降级，记录出来便于排查
+      return { forceLlm: true, keyword: kw, rule };
+    }
+    if (rule.kind === 'local') return { forceLocal: true, keyword: kw, rule };
+    return { forceLlm: true, keyword: kw, rule };
+  }
+  return cfg.route_priority === 'llm' ? { forceLlm: true } : {};
 }
 
 async function callLegacyWebhook(cmd: HaCommand, cfg: BridgeConfig): Promise<boolean> {
@@ -809,6 +876,7 @@ function routeLabel(action: string, engine?: string, reason?: string): string {
   if (action === 'ha-error') return '执行失败（' + (engine === 'llm' ? '大模型' : engine === 'local' ? '本地' : '规则') + '路线）';
   if (engine === 'mijia') return '米家跳过 · 交小爱 · 0 token';
   if (engine === 'music') return '音乐放行 · 交 Songloft · 0 token';
+  if (engine === 'binding') return '手动指定实体 · 本地直连 · 0 token';
   if (engine === 'local') return action === 'forwarded' ? '本地直连 HA · 0 token' : '本地跳过 · 0 token';
   if (engine === 'llm') return '大模型决策 · 直连 HA · 耗 token';
   if (engine === 'rule-direct') return '规则直连 HA · 0 token';
@@ -965,12 +1033,28 @@ async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { a
     return { action: 'skip', reason: 'music-passthrough', engine: 'music', localPath: true };
   }
 
+  // v1.7.4：手动路由决策（指定实体 > 强制本地 > 强制大模型 > 全局优先路线）
+  const route = decideRoute(q, cfg, baseEntities);
+  let interrupted = false;
+
+  // 指定实体绑定：直接打目标实体，不经过规则/大模型，零 token
+  if (route.binding) {
+    interrupted = await interruptXiaoai(target, cfg);
+    const ok = await callHAService(route.binding.cmd, cfg);
+    await speakFeedback(route.binding.cmd, entityName(baseEntities, route.binding.entity.entity_id), ok, target, cfg);
+    songloft.log.info(`[HAVB] 手动指定实体 ${route.binding.entity.entity_id} -> ${route.binding.cmd.service} (${route.keyword})`);
+    return {
+      action: ok ? 'forwarded' : 'ha-error', engine: 'binding', localPath: true,
+      command: route.binding.cmd, entity_id: route.binding.entity.entity_id,
+      interrupted, feedback: cfg.voice_feedback, manualKeyword: route.keyword,
+    };
+  }
+
   // v1.7.0：本地优先——规则预判一次，既用于快速打断，也用于本地直连判定。
   // 命中就立刻打断小爱默认回答，不等 LLM（晚打断容易出现两段回答叠在一起）。
   const fastParsed = parseRule(q, baseEntities);
   const fastCmd = fastParsed.command ? ruleToCommand(fastParsed) : null;
-  let interrupted = false;
-  if (fastParsed.command) interrupted = await interruptXiaoai(target, cfg);
+  if (fastParsed.command && !route.forceLlm) interrupted = await interruptXiaoai(target, cfg);
 
   // v1.7.0：明确的音乐/闲聊/定时任务 → 交给小爱，零 token
   if (isNonControlIntent(q, fastParsed)) {
@@ -979,7 +1063,10 @@ async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { a
   }
 
   // v1.7.0：高置信度简单命令 → 本地直连 HA，零 token
-  if (cfg.local_fast_path !== false && fastCmd && isSimpleCommand(q, fastParsed, baseEntities)) {
+  // v1.7.4：route.forceLocal=关键词强制本地；route.forceLlm=强制/优先大模型时跳过本地快路径
+  const canLocalFast = route.forceLocal === true
+    || (cfg.local_fast_path !== false && !route.forceLlm && isSimpleCommand(q, fastParsed, baseEntities));
+  if (canLocalFast && fastCmd) {
     stat.local++;
     const ok = await callHAService(fastCmd, cfg);
     await speakFeedback(fastCmd, entityName(baseEntities, fastCmd.entity_id), ok, target, cfg);
@@ -991,7 +1078,8 @@ async function handleOne(q: string, cfg: BridgeConfig, target: VoiceTarget = { a
   }
 
   let llmEntities: HaEntity[] = [];
-  if (cfg.mode === 'llm' && cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model && cfg.ha_token) {
+  // v1.7.4：强制本地时即使规则没命中，也不升级到大模型
+  if (!route.forceLocal && cfg.mode === 'llm' && cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model && cfg.ha_token) {
     try {
       llmEntities = await fetchEntities(cfg);
       const cmd = await parseWithLLM(q, cfg, llmEntities);
@@ -1039,7 +1127,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
     return json({
       plugin: 'ha-voice-bridge',
       displayName: 'HA语音桥接',
-      version: '1.7.3',
+      version: '1.7.4',
       enabled: cfg.enabled,
       mode: cfg.mode,
       localFastPath: cfg.local_fast_path !== false,
@@ -1183,9 +1271,31 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
       const body = parseBody(req.body);
       const text = String(body.text || '');
       const cfg = await loadConfig();
-      let detail: any = { text, mode: cfg.mode, localFastPath: cfg.local_fast_path !== false };
+      let detail: any = {
+        text, mode: cfg.mode, localFastPath: cfg.local_fast_path !== false,
+        routePriority: cfg.route_priority || 'local',
+        manualRules: {
+          forceLlm: cfg.force_llm_keywords || '', forceLocal: cfg.force_local_keywords || '',
+          bindings: cfg.entity_bindings || '',
+        },
+      };
       let testEntities: HaEntity[] = [];
       try { testEntities = await entitiesForRule(cfg); } catch { /* 实体列表不可用时按空列表判定 */ }
+      // v1.7.4：手动路由在最前面判定，便于测试页看到「指定实体/强制路线」是否生效
+      const testRoute = decideRoute(text, cfg, testEntities);
+      detail.routeDecision = {
+        source: testRoute.rule ? `手动规则(${testRoute.rule.kind})` : `全局优先(${cfg.route_priority || 'local'})`,
+        keyword: testRoute.keyword || '', forceLlm: !!testRoute.forceLlm,
+        forceLocal: !!testRoute.forceLocal,
+        binding: testRoute.binding ? { entity_id: testRoute.binding.entity.entity_id, service: testRoute.binding.cmd.service } : null,
+      };
+      if (testRoute.binding) {
+        detail.localFast = {
+          used: true, engine: 'binding', reason: '手动指定实体', tokenCost: 0,
+          command: testRoute.binding.cmd,
+        };
+        return json(detail);
+      }
       // v1.7.0：与真实链路同序判定；本地能处理就直接返回，测试本身也不烧 token
       const mj = await mijiaHit(text, cfg, testEntities);
       if (mj) {
@@ -1209,11 +1319,19 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
         return json(detail);
       }
       const fastCmd = fastParsed.command ? ruleToCommand(fastParsed) : null;
-      if (cfg.local_fast_path !== false && fastCmd && isSimpleCommand(text, fastParsed, testEntities)) {
-        detail.localFast = { used: true, engine: 'local', reason: 'simple-command', tokenCost: 0, command: fastCmd };
+      const canLocalFast = testRoute.forceLocal === true
+        || (cfg.local_fast_path !== false && !testRoute.forceLlm && isSimpleCommand(text, fastParsed, testEntities));
+      if (canLocalFast && fastCmd) {
+        detail.localFast = {
+          used: true, engine: 'local', tokenCost: 0,
+          reason: testRoute.forceLocal ? '手动强制本地' : 'simple-command', command: fastCmd,
+        };
         return json(detail);
       }
-      detail.localFast = { used: false, reason: '规则无法确定，需大模型解析复杂语句' };
+      detail.localFast = {
+        used: false,
+        reason: testRoute.forceLlm ? '手动强制/优先大模型' : '规则无法确定，需大模型解析复杂语句',
+      };
 
       const llmConfigured = !!(cfg.llm_base_url && cfg.llm_api_key && cfg.llm_model && cfg.ha_token);
       if (cfg.mode === 'llm' && llmConfigured) {
@@ -1278,7 +1396,7 @@ async function onHTTPRequest(req: HTTPRequest): Promise<HTTPResponse> {
 globalThis.onInit = async function (): Promise<void> {
   await loadHistory();
   await loadLlmUsage();
-  songloft.log.info('[HAVB] HA语音桥接 v1.7.3 initialized (零冷水独立开关识别 + 音乐放行 + 本地优先零token + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
+  songloft.log.info('[HAVB] HA语音桥接 v1.7.4 initialized (手动路由: 指定实体/强制本地/强制大模型/优先路线 + 零冷水识别 + 音乐放行 + LLM设备裁剪 + 米家排除 + 20条路线记录 + 小爱打断/语音反馈 + 模型检测/7天token记录)');
 };
 globalThis.onDeinit = async function (): Promise<void> {
   songloft.log.info('[HAVB] ha-voice-bridge deinitialized');
